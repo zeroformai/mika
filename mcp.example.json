@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "remote-example": {
+      "type": "http",
+      "url": "https://mcp.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer REPLACE_WITH_MCP_TOKEN"
+      },
+      "timeoutSeconds": 60,
+      "disabled": true
+    },
+    "local-example": {
+      "command": "/workspace/bin/my-mcp-server",
+      "args": ["--stdio"],
+      "env": {},
+      "timeoutSeconds": 60,
+      "disabled": true
+    }
+  }
+}

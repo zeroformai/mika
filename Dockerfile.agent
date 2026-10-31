@@ -1,0 +1,26 @@
+FROM golang:1.27.3-bookworm AS build
+WORKDIR /src
+ARG GOPROXY=https://proxy.golang.org,direct
+ARG GOSUMDB=sum.golang.org
+ENV GOPROXY=$GOPROXY \
+    GOSUMDB=$GOSUMDB \
+    GOTOOLCHAIN=local
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd/mika-agent ./cmd/mika-agent
+COPY internal ./internal
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/mika-agent ./cmd/mika-agent
+
+FROM debian:bookworm-slim
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bash ca-certificates passwd \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --uid 1000 --create-home --shell /bin/bash agent \
+    && mkdir -p /workspace \
+    && chown 1000:1000 /workspace
+COPY --from=build /out/mika-agent /usr/local/bin/mika-agent
+USER 1000:1000
+WORKDIR /workspace
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/mika-agent"]

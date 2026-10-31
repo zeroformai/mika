@@ -1,0 +1,6 @@
+data/
+.env
+mcp.json
+*.exe
+build/
+.cursor/

@@ -1,0 +1,3 @@
+[submodule "third_party/ncaptcha"]
+	path = third_party/ncaptcha
+	url = https://github.com/haitang000/nCaptcha.git

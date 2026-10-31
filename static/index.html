@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="color-scheme" content="light">
+  <title>Mika</title>
+  <style>
+    .page-loader {
+      position: fixed;
+      inset: 0;
+      z-index: 100;
+      display: grid;
+      place-items: center;
+      background: #fff;
+    }
+    .page-loader[hidden] { display: none; }
+    .page-loader-spinner {
+      width: 32px;
+      height: 32px;
+      box-sizing: border-box;
+      border: 3px solid #ededed;
+      border-top-color: #22262f;
+      border-radius: 50%;
+      animation: page-loader-spin 800ms linear infinite;
+    }
+    #app[aria-busy="true"] { visibility: hidden; }
+    @keyframes page-loader-spin { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) {
+      .page-loader-spinner { animation: none; }
+    }
+  </style>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2">
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16.png">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="stylesheet" href="/style.css?v=34">
+</head>
+<body>
+  <a class="skip" href="#prompt">到输入框</a>
+  <div id="page-loader" class="page-loader" role="status" aria-live="polite" aria-label="正在加载 Mika">
+    <span class="page-loader-spinner" aria-hidden="true"></span>
+  </div>
+  <div class="app" id="app" aria-busy="true" inert>
+    <aside class="sidebar" id="sidebar" aria-label="对话导航">
+      <div class="brand">
+        <img class="brand-logo" src="/logo.svg?v=2" alt="Mika" width="104" height="26">
+        <button class="sidebar-search" id="task-search-toggle" type="button" aria-label="搜索聊天" title="搜索聊天（Ctrl / ⌘ + K）" aria-controls="task-search-dialog" aria-haspopup="dialog" aria-expanded="false"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" stroke="currentColor" stroke-width="1.5"/><path d="m16 16 4 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>
+        <button class="sidebar-close" id="sidebar-close" type="button" aria-label="收起侧边栏" title="收起侧边栏"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>
+      </div>
+      <button class="btn btn-primary icon-btn" id="new-task" type="button" data-icon-play>
+        <span class="icon-slot" data-icon="plus"></span>
+        新建任务
+      </button>
+      <nav id="task-list" class="task-list" aria-label="任务"></nav>
+      <div class="account">
+        <button id="account-trigger" class="account-trigger" type="button" popovertarget="account-menu" aria-label="账户菜单" aria-haspopup="menu" aria-expanded="false" aria-controls="account-menu">
+          <svg class="account-avatar" width="34" height="34" viewBox="0 0 30 30" fill="none" aria-hidden="true"><circle cx="15" cy="15" r="15" fill="#555"/><circle cx="15" cy="10.5" r="5" fill="#fff"/><path d="M5.5 23c.9-4 4.4-6 9.5-6s8.6 2 9.5 6a12.5 12.5 0 0 1-19 0Z" fill="#fff"/></svg>
+          <span class="account-info"><span id="account-email" class="account-email"></span><span class="account-type">个人账户</span></span>
+        </button>
+        <div id="account-menu" class="account-menu" popover="auto" aria-label="账户">
+          <div class="account-menu-header">
+            <svg class="account-avatar" width="34" height="34" viewBox="0 0 30 30" fill="none" aria-hidden="true"><circle cx="15" cy="15" r="15" fill="#555"/><circle cx="15" cy="10.5" r="5" fill="#fff"/><path d="M5.5 23c.9-4 4.4-6 9.5-6s8.6 2 9.5 6a12.5 12.5 0 0 1-19 0Z" fill="#fff"/></svg>
+            <div class="account-info"><span id="account-menu-name" class="account-email"></span><span class="account-type">个人账户</span><span id="account-menu-email" class="account-address"></span></div>
+          </div>
+          <div class="account-menu-actions" role="menu" aria-label="账户操作">
+            <button class="account-menu-item" id="shortcut-help-btn" role="menuitem" type="button">
+              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="m5.6 5.6 3.6 3.6m5.6 5.6 3.6 3.6m0-12.8-3.6 3.6m-5.6 5.6-3.6 3.6"/></svg>
+              <span>帮助与快捷键</span>
+              <svg class="account-menu-chevron" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+            </button>
+            <a class="account-menu-item" role="menuitem" href="/terms"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Zm0 0v6h6M8 13h8m-8 4h6"/></svg><span>用户协议</span></a>
+            <a class="account-menu-item" role="menuitem" href="/privacy"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m12 3 8 3v6c0 4.5-5 7.8-8 9-3-1.2-8-4.5-8-9V6Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/></svg><span>隐私政策</span></a>
+            <div class="account-menu-divider" role="separator"></div>
+            <button class="account-menu-item account-logout" id="logout-trigger" type="button" role="menuitem" aria-haspopup="dialog" aria-controls="logout-dialog"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M9 4H5v16h4m6-13 5 5-5 5m-5-5h10"/></svg><span>退出登录</span></button>
+          </div>
+        </div>
+      </div>
+    </aside>
+    <div class="workspace is-home" id="workspace">
+      <div class="mobile-bar">
+        <button class="sidebar-toggle" id="sidebar-toggle" type="button" aria-label="展开侧边栏" aria-expanded="false" aria-controls="sidebar-drawer" aria-haspopup="dialog"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3" stroke="currentColor" stroke-width="1.5"/><path d="M9 4v16" stroke="currentColor" stroke-width="1.5"/></svg></button>
+        <img class="mobile-brand" src="/logo.svg?v=2" alt="Mika" width="104" height="26">
+        <button class="btn btn-primary icon-btn" id="new-task-mobile" type="button" aria-label="新建任务" data-icon-play>
+          <span class="icon-slot" data-icon="plus"></span>
+          <span class="btn-label">新建任务</span>
+        </button>
+      </div>
+      <header class="topbar" id="topbar" hidden>
+        <div class="title-edit">
+          <span id="title-activity" class="activity-spinner" aria-hidden="true" hidden></span>
+          <button id="title" class="title-button" type="button">—</button>
+          <input id="title-input" class="title-input" hidden maxlength="32" aria-label="任务标题" autocomplete="off">
+        </div>
+        <div class="topbar-actions">
+          <button class="btn btn-secondary icon-btn" id="computer-toggle" type="button" aria-pressed="false" aria-expanded="false" aria-controls="computer" aria-label="电脑" data-icon-play>
+            <span class="icon-slot" data-icon="computer"></span>
+            <span class="btn-label">电脑</span>
+          </button>
+          <button class="btn btn-secondary" id="conversation-more" type="button" aria-label="更多会话操作" aria-expanded="false" aria-controls="conversation-menu" popovertarget="conversation-menu"><svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="4" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="20" cy="12" r="1.5"/></svg></button>
+          <div id="conversation-menu" class="conversation-menu" popover="auto" aria-label="会话操作">
+          <p id="status" class="status" role="status">—</p>
+          <button class="btn btn-secondary icon-btn" id="notify-toggle" type="button" aria-pressed="false" aria-label="完成通知" data-icon-play hidden>
+            <span class="icon-slot" data-icon="bell"></span>
+            <span class="btn-label">完成通知</span>
+          </button>
+          <button class="btn btn-secondary icon-btn" id="export" type="button" aria-label="导出对话" data-icon-play hidden>
+            <span class="icon-slot" data-icon="download"></span>
+            <span class="btn-label">导出对话</span>
+          </button>
+          <button class="btn btn-secondary icon-btn" id="resume" type="button" aria-label="恢复" hidden data-icon-play>
+            <span class="icon-slot" data-icon="play"></span>
+            <span class="btn-label">恢复</span>
+          </button>
+          <button class="btn btn-secondary icon-btn" id="delete" type="button" aria-label="删除" hidden data-icon-play>
+            <span class="icon-slot" data-icon="trash"></span>
+            <span class="btn-label">删除</span>
+          </button>
+          </div>
+        </div>
+      </header>
+      <div class="split" id="split">
+        <section class="chat" aria-label="对话">
+          <div class="chat-column">
+            <div id="banner" class="banner" hidden role="alert"></div>
+            <div id="chat-search" class="chat-search" hidden>
+              <label class="visually-hidden" for="chat-search-input">在对话中搜索</label>
+              <input id="chat-search-input" class="chat-search-input" type="search" placeholder="在对话中搜索" autocomplete="off" aria-label="在对话中搜索">
+              <span id="chat-search-count" class="chat-search-count" aria-live="polite">0/0</span>
+              <span id="chat-search-note" class="chat-search-note" hidden>当前浏览器不支持高亮，结果只跳转不标记。</span>
+              <button class="btn btn-secondary icon-btn" id="chat-search-prev" type="button" aria-label="上一个匹配">
+                <span class="btn-label">上一个</span>
+              </button>
+              <button class="btn btn-secondary icon-btn" id="chat-search-next" type="button" aria-label="下一个匹配">
+                <span class="btn-label">下一个</span>
+              </button>
+              <button class="btn btn-secondary icon-btn" id="chat-search-close" type="button" aria-label="关闭搜索">
+                <span class="btn-label">关闭</span>
+              </button>
+            </div>
+            <div id="transcript" class="transcript" tabindex="0"></div>
+            <div id="message-queue" class="message-queue" aria-label="排队消息" aria-live="polite" hidden></div>
+            <form id="composer" class="composer">
+              <div id="pending" class="pending"></div>
+              <label class="visually-hidden" for="prompt">指令</label>
+              <textarea id="prompt" rows="1" placeholder="畅所欲言..." title="Enter 发送，Shift+Enter 换行。文件可拖到这里，也可以直接粘贴截图。"></textarea>
+              <div class="composer-bar">
+                <button class="composer-import icon-btn" id="import-file" type="button" aria-label="添加文件" title="添加文件" data-icon-play>
+                  <span class="icon-slot" data-icon="plus"></span>
+                  <span class="composer-import-label">添加文件</span>
+                </button>
+                <div class="composer-actions">
+                  <select id="model" hidden>
+                    <option value="iceman-contributor-free">Lite</option>
+                    <option value="deepseek-v4.1-flash" selected>Pro</option>
+                  </select>
+                  <span id="model-label" class="visually-hidden">模型</span>
+                  <button id="model-trigger" class="model-select" type="button" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-controls="model-menu" aria-labelledby="model-label model-value" popovertarget="model-menu">
+                    <span id="model-value">Pro</span>
+                    <svg class="model-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                  </button>
+                  <div id="model-menu" class="model-menu" role="listbox" aria-label="选择模型" popover="auto">
+                    <div id="model-option-lite" class="model-option" role="option" aria-selected="false" data-model="iceman-contributor-free">
+                      <span class="model-option-name">Mika 1.0 Lite</span>
+                    </div>
+                    <div id="model-option-pro" class="model-option" role="option" aria-selected="true" data-model="deepseek-v4.1-flash">
+                      <span class="model-option-name">Mika 1.0 Pro</span>
+                    </div>
+                  </div>
+                  <button class="btn btn-secondary icon-btn" id="stop-turn" type="button" aria-label="停止" title="停止生成" hidden>
+                    <span class="icon-slot" data-icon="stop"></span>
+                    <span class="btn-label">停止</span>
+                  </button>
+                  <button class="btn btn-primary icon-btn" id="send" type="submit" aria-label="发送" title="发送" data-icon-play>
+                    <span class="icon-slot" data-icon="arrow-up"></span>
+                    <span class="btn-label">发送</span>
+                  </button>
+                </div>
+              </div>
+              <input class="visually-hidden" id="file-input" type="file" multiple>
+            </form>
+            <div id="home-examples" class="hero-examples" aria-label="试试这些任务"></div>
+          </div>
+        </section>
+      </div>
+    </div>
+    <aside class="computer" id="computer" hidden inert aria-label="Mika 的电脑">
+      <div class="computer-head">
+        <strong>Mika 的电脑</strong>
+        <div class="tabs" role="tablist" aria-label="电脑">
+          <button id="tab-terminal" class="icon-btn" type="button" role="tab" aria-selected="true" aria-controls="terminal" data-icon-play>
+            <span class="icon-slot" data-icon="document-code"></span>
+            终端
+          </button>
+          <button id="tab-files" class="icon-btn" type="button" role="tab" aria-selected="false" aria-controls="file-pane" data-icon-play>
+            <span class="icon-slot" data-icon="folder"></span>
+            文件
+          </button>
+        </div>
+        <button class="btn btn-secondary icon-btn" id="computer-close" type="button" aria-label="关闭" data-icon-play>
+          <span class="icon-slot" data-icon="close"></span>
+        </button>
+      </div>
+      <div id="terminal" class="terminal" role="tabpanel" aria-labelledby="tab-terminal">
+        <div class="terminal-toolbar">
+          <span class="terminal-shell"><span aria-hidden="true">❯_</span> bash</span>
+          <span class="terminal-directory">/workspace</span>
+          <span class="terminal-readonly" title="查看 Mika 的命令执行记录">只读</span>
+          <span id="terminal-status" class="terminal-status">就绪</span>
+        </div>
+        <div id="terminal-output" class="terminal-output" tabindex="0" aria-label="终端输出"></div>
+      </div>
+      <div id="file-pane" class="file-pane" role="tabpanel" aria-labelledby="tab-files" hidden>
+        <div class="file-tools">
+          <nav id="file-path" class="file-path" aria-label="文件路径"></nav>
+          <div class="file-actions">
+            <button id="file-up" class="file-action" type="button" aria-label="返回上级目录" title="返回上级目录" disabled><svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m6 10 6-6 6 6M12 4v16" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+            <button id="file-refresh" class="file-action" type="button" aria-label="刷新文件" title="刷新文件"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 8a8 8 0 1 0 0 8M20 4v5h-5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+            <span class="file-actions-divider" aria-hidden="true"></span>
+            <span class="file-location-label">工作区文件</span>
+            <button class="file-action file-import icon-btn" id="import-dir" type="button" data-icon-play>
+              <span class="icon-slot" data-icon="plus"></span>
+              导入文件
+            </button>
+          </div>
+        </div>
+        <div id="file-list-labels" class="file-list-labels" hidden><span>名称</span><span>大小</span></div>
+        <div id="files" class="file-list"></div>
+        <div id="file-summary" class="file-summary" role="status"></div>
+      </div>
+      <div class="playback" id="playback">
+        <button class="play-btn" id="play-prev" type="button" aria-label="上一步">‹</button>
+        <button class="play-btn" id="play-toggle" type="button" aria-label="播放">▶</button>
+        <input id="play-range" type="range" min="0" max="0" value="0" aria-label="工具步骤">
+        <span id="play-state" class="play-state">已完成</span>
+        <span id="play-title" class="play-title"></span>
+      </div>
+    </aside>
+  </div>
+  <template id="hero-mark">
+    <svg class="hero-mark" viewBox="0 13 65 54" width="65" height="54" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+      <rect width="65" height="54" y="13" rx="27" fill="currentColor"/>
+      <g class="hero-face">
+        <g transform="matrix(.945519,-.325568,.325568,.945519,23.3656,28.2815)">
+          <g class="hero-blink"><path class="hero-eye hero-eye-left" d="M5 5 C5 9 5 15 5 19" fill="none" stroke="#fff" stroke-width="10" stroke-linecap="round"/></g>
+        </g>
+        <g transform="matrix(.939693,-.34202,.34202,.939693,41,25.4202)">
+          <g class="hero-blink"><path class="hero-eye hero-eye-right" d="M5 5 C5 8 5 13.477295 5 16.477295" fill="none" stroke="#fff" stroke-width="10" stroke-linecap="round"/></g>
+        </g>
+      </g>
+    </svg>
+  </template>
+  <template id="chat-skeleton">
+    <div class="chat-skeleton" aria-hidden="true">
+      <div class="skeleton-user"><span class="skeleton-bar"></span><span class="skeleton-bar"></span></div>
+      <div class="skeleton-answer">
+        <span class="skeleton-avatar"></span>
+        <div class="skeleton-lines"><span class="skeleton-bar"></span><span class="skeleton-bar"></span><span class="skeleton-bar"></span><span class="skeleton-bar"></span></div>
+      </div>
+      <div class="skeleton-user skeleton-user-short"><span class="skeleton-bar"></span></div>
+      <div class="skeleton-answer">
+        <span class="skeleton-avatar"></span>
+        <div class="skeleton-lines"><span class="skeleton-bar"></span><span class="skeleton-bar"></span><span class="skeleton-bar"></span></div>
+      </div>
+    </div>
+  </template>
+  <dialog id="sidebar-drawer" class="sidebar-drawer" aria-label="对话导航"></dialog>
+  <dialog id="logout-dialog" class="logout-dialog" aria-labelledby="logout-title" aria-describedby="logout-description">
+    <h2 id="logout-title">退出登录？</h2>
+    <p id="logout-description">在这之后您需要重新登录以访问会话记录和数据</p>
+    <form id="logout-form" class="logout-actions" method="post" action="/logout">
+      <button id="logout-cancel" class="btn btn-secondary" type="button" autofocus>取消</button>
+      <button id="logout-confirm" class="btn btn-primary" type="submit">退出登录</button>
+    </form>
+  </dialog>
+  <dialog id="task-search-dialog" class="task-search-dialog" aria-label="搜索聊天">
+    <div class="task-search-head">
+      <input id="task-search" class="task-search" type="search" placeholder="搜索..." autocomplete="off" aria-label="搜索聊天" aria-controls="task-search-results" autofocus>
+      <button id="task-search-close" class="task-search-close" type="button" aria-label="关闭搜索" title="关闭搜索"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>
+    </div>
+    <h2 id="task-search-heading" class="task-search-heading">最近聊天</h2>
+    <p id="task-search-count" class="visually-hidden" role="status" aria-live="polite"></p>
+    <nav id="task-search-results" class="task-search-results" aria-labelledby="task-search-heading"></nav>
+  </dialog>
+  <dialog id="shortcut-help" class="shortcut-help" aria-labelledby="shortcut-help-title">
+    <div class="shortcut-head">
+      <h2 id="shortcut-help-title">快捷键</h2>
+      <button class="btn btn-secondary icon-btn" id="shortcut-help-close" type="button" aria-label="关闭快捷键帮助" data-icon-play>
+        <span class="icon-slot" data-icon="close"></span>
+        <span class="btn-label">关闭</span>
+      </button>
+    </div>
+    <dl class="shortcut-list">
+      <div class="shortcut-row">
+        <dt><kbd>Ctrl</kbd>/<kbd>⌘</kbd> + <kbd>K</kbd></dt>
+        <dd>搜索聊天</dd>
+      </div>
+      <div class="shortcut-row">
+        <dt><kbd>Ctrl</kbd>/<kbd>⌘</kbd> + <kbd>F</kbd></dt>
+        <dd>在对话中搜索</dd>
+      </div>
+      <div class="shortcut-row">
+        <dt><kbd>Enter</kbd> / <kbd>Shift</kbd> + <kbd>Enter</kbd></dt>
+        <dd>发送 / 换行</dd>
+      </div>
+      <div class="shortcut-row">
+        <dt><kbd>↑</kbd> / <kbd>↓</kbd></dt>
+        <dd>翻看输入历史</dd>
+      </div>
+      <div class="shortcut-row">
+        <dt><kbd>?</kbd> / <kbd>F1</kbd></dt>
+        <dd>打开这个帮助</dd>
+      </div>
+      <div class="shortcut-row">
+        <dt><kbd>Esc</kbd></dt>
+        <dd>关闭帮助、搜索或文件预览</dd>
+      </div>
+    </dl>
+  </dialog>
+  <dialog id="message-captcha-dialog" class="message-captcha-dialog" aria-labelledby="message-captcha-title" aria-describedby="message-captcha-description">
+    <h2 id="message-captcha-title">请完成安全验证</h2>
+    <p id="message-captcha-description">消息发送过于频繁，验证通过后将自动发送当前消息。</p>
+    <div id="message-captcha" aria-label="安全验证"></div>
+    <p id="message-captcha-status" role="status">正在加载安全验证…</p>
+    <button id="message-captcha-cancel" class="btn btn-secondary" type="button" autofocus>取消发送</button>
+  </dialog>
+  <script src="/message-captcha.js?v=1"></script>
+  <script src="/app.js?v=30"></script>
+</body>
+</html>

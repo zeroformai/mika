@@ -1,0 +1,68 @@
+/* Loaded inside nCaptcha's open shadow root by auth.js. Only theme the button. */
+:host {
+  display: block;
+  width: 100%;
+  font-family: inherit;
+  color-scheme: light;
+}
+
+.widget {
+  width: 100%;
+  min-height: 64px;
+  padding: 0 25px;
+  gap: 16px;
+  box-shadow: 0 4px 32px rgb(34 38 47 / 4%);
+  transition: border-color 150ms ease, background 150ms ease, box-shadow 150ms ease;
+}
+
+.widget .label {
+  min-width: 0;
+  font-size: 20px;
+  font-weight: 300;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.widget .mark {
+  order: 1;
+  margin-left: auto;
+  border-width: 1.5px;
+  border-color: #c5c7cc;
+  border-radius: 50%;
+}
+
+.widget:hover {
+  border-color: #c5c7cc;
+  transform: none;
+}
+
+.widget:active {
+  background: #f8f8f8;
+  transform: none;
+}
+
+.widget:focus-visible {
+  border-color: #8b93a5;
+  outline: 2px solid #cdd6ed;
+  outline-offset: 3px;
+  box-shadow: 0 4px 32px rgb(34 38 47 / 6%);
+}
+
+.widget.loading .mark { border-color: var(--_captcha-accent); }
+
+.widget.verified .mark { border-color: var(--_captcha-success); }
+
+.widget.verified:hover { border-color: var(--_captcha-success); }
+
+.widget.error .mark, .widget.error:hover { border-color: var(--_captcha-danger); }
+
+.feedback {
+  max-width: 100%;
+  padding-inline: 25px;
+  font-size: 13px;
+}
+
+@media (max-width: 480px) {
+  .widget { min-height: 58px; }
+  .widget .label { font-size: 18px; }
+}
