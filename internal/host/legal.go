@@ -11,8 +11,9 @@ const (
 )
 
 type legalDoc struct {
-	Title string
-	Body  string
+	Title   string
+	Body    string
+	Updated string // 留空时使用 legalUpdated
 }
 
 var legalShell = template.Must(template.New("legal").Parse(`<!DOCTYPE html>
@@ -54,9 +55,13 @@ func (s *Server) legalPage(doc legalDoc) http.HandlerFunc {
 		if origin == "" {
 			origin = "本服务"
 		}
+		updated := doc.Updated
+		if updated == "" {
+			updated = legalUpdated
+		}
 		_ = page.Execute(w, legalView{
 			Title:   doc.Title,
-			Updated: legalUpdated,
+			Updated: updated,
 			Origin:  origin,
 			Body:    template.HTML(doc.Body),
 		})
@@ -115,7 +120,7 @@ var legalTerms = legalDoc{Title: "用户协议", Body: `
 <p>如对本协议有疑问，请联系：<a href="mailto:` + legalContactEmail + `">` + legalContactEmail + `</a>。</p>
 `}
 
-var legalPrivacy = legalDoc{Title: "隐私政策", Body: `
+var legalPrivacy = legalDoc{Title: "隐私政策", Updated: "2026-11-05", Body: `
 <p>本政策说明 Mika 在你使用期间收集哪些信息、如何使用与保存，以及你享有的权利。Mika 是部署在特定服务器上的应用，运营者为该服务的部署者，联系方式见文末。</p>
 
 <h2>1. 我们收集的信息</h2>
@@ -135,6 +140,7 @@ var legalPrivacy = legalDoc{Title: "隐私政策", Body: `
 <h2>3. 第三方共享与委托处理</h2>
 <ul>
 <li><strong>模型服务提供商</strong>：为生成回复，本服务会把系统提示、对话消息、工具定义与工具执行结果发送给你所选模型对应的上游服务商，并附带一个任务标识请求头。这些内容会被第三方按其公开的隐私政策处理；模型服务的 API 密钥只保存在部署主机，不会下发给容器。</li>
+<li><strong>模型训练</strong>：部分模型服务提供商可能记录、保存收到的系统提示、对话与工具执行结果，并将其中部分内容用于模型训练或服务改进。是否用于训练、能否关闭，取决于该服务商的政策以及你所用账户或接口的类型，本服务无法替你更改服务商侧的这一设置。请不要在任务中提交你不希望被第三方保存或用于训练的内容；如需确认，请查阅所选服务商的隐私政策或账户设置。运营者自身不会将你的信息用于训练模型。</li>
 <li><strong>模型目录服务</strong>：为获取模型上下文长度，本服务会向公开的模型目录（models.dev）请求模型元数据，请求中不包含 API 密钥、对话内容或账号信息。</li>
 <li><strong>联网搜索服务</strong>：使用联网搜索工具时，本服务会把搜索查询词和结果数量发送给部署者配置的搜索服务（Tavily、Serper、SearXNG 或 DuckDuckGo），以获取网页标题、链接和摘要。查询词可能根据你的任务内容生成；搜索请求不附带整段聊天记录、模型密钥或任务令牌。搜索结果作为工具记录保存，并发送给模型服务用于生成回答；搜索 API 密钥只保存在部署主机。</li>
 <li><strong>反向代理与网络服务</strong>：本服务通常部署在 HTTPS 反向代理之后。代理或网络服务商可能记录访问 IP、时间和请求路径，用于安全防护与故障排查，具体取决于部署者的配置。</li>

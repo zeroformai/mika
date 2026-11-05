@@ -35,6 +35,7 @@ func TestLegalPagesArePublic(t *testing.T) {
 				"隐私政策",
 				"我们收集的信息",
 				"第三方共享与委托处理",
+				"模型训练",
 				"models.dev",
 				"mika-session",
 				legalContactEmail,
