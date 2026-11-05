@@ -8,11 +8,29 @@ const statusLabel = {
 };
 
 const state = {
+  mode: "work",
+  github: null,
+  githubRequest: null,
+  githubRevision: 0,
+  githubError: "",
+  githubConnecting: false,
+  projectRepository: "",
+  repositories: [],
+  repositoryPage: 0,
+  repositoriesMore: false,
+  repositoriesLoading: false,
+  repositoriesError: "",
+  repositorySaving: false,
+  repositoryLoadVersion: 0,
   tasks: [],
+  tasksLoading: false,
   currentId: "",
   loadingTaskId: "",
   task: null,
   events: [],
+  historyBefore: "",
+  historyRequest: null,
+  historyError: false,
   busy: false,
   queue: [],
   sending: false,
@@ -21,6 +39,9 @@ const state = {
   filePath: "",
   fileList: null,
   fileCount: null,
+  filesDirty: true,
+  fileRevision: 0,
+  fileRequest: null,
   preview: null,
   source: null,
   lastSeq: 0,
@@ -56,27 +77,45 @@ const state = {
   notifySeqs: {},
   notified: {},
   notifyReady: false,
+  usernamePolicy: null,
   tickBusy: false,
+  usage: null,
+  usageReceivedAt: 0,
+  quotaRejectedKind: "",
 };
+
+const loadedPanels = new Map();
+const panelRequests = new Map();
+const panelStyles = new Map();
+// Keep deferred markup, modules and styles on the same release as this script.
+// The CDN caches JavaScript even when the origin asks it to revalidate.
+const panelAssetVersion = new URL(document.currentScript.src).searchParams.get("v") || "1";
+let pendingPanelOpen = null;
+let panelLoadAttempt = 0;
 
 let transcriptSig = "";
 let taskSearchSig = "";
 let taskLoadVersion = 0;
+let taskRefreshVersion = 0;
 let waitCarousel = null;
 let waitSourcesVersion = 0;
 let messageCopyFrame = 0;
+let promptSize = null;
 
 const banner = document.getElementById("banner");
 const prompt = document.getElementById("prompt");
 const modelSelect = document.getElementById("model");
 const modelStorageKey = "mika-model";
-const modelIDs = ["iceman-contributor-free", "deepseek-v4.1-flash"];
+const modelIDs = ["iceman-contributor-free", "deepseek-v4.1-flash", "gpt-6.1-sol"];
 const drafts = {};
 
 const draftPrefix = "mika-draft:";
 const historyPrefix = "mika-history:";
 const seenPrefix = "mika-seen:";
+const seenSeqs = new Map();
+const seenSync = new Map();
 const notifyStorageKey = "mika-notify";
+let preferences = { enterToSend: true, showExamples: true };
 const maxHistoryItems = 50;
 const heroExamples = [
   { label: "开发一款游戏", icon: "game", prompt: "帮我开发一款小游戏，先和我一起确定玩法和风格。" },
@@ -148,6 +187,288 @@ function storageRemove(key) {
   }
 }
 
+(() => {
+  const buttons = document.querySelectorAll(".home-mode-switch button");
+  state.mode = storageGet("mika-mode") === "code" ? "code" : "work";
+  syncModeSelection();
+  buttons.forEach((button) => button.addEventListener("click", () => switchMode(button.dataset.mode)));
+})();
+
+function syncModeSelection() {
+  document.getElementById("workspace").dataset.mode = state.mode;
+  document.querySelectorAll(".home-mode-switch button").forEach((button) => {
+    button.setAttribute("aria-pressed", String(button.dataset.mode === state.mode));
+    button.disabled = Boolean(state.creating || state.sending || state.uploading);
+  });
+}
+
+async function switchMode(mode) {
+  if (!["work", "code"].includes(mode) || mode === state.mode || state.currentId || state.loadingTaskId
+      || state.creating || state.sending || state.uploading) return;
+  stashDraft();
+  if (state.draftTimer) window.clearTimeout(state.draftTimer);
+  state.draftTimer = 0;
+  state.mode = mode;
+  storageSet("mika-mode", mode);
+  syncModeSelection();
+  state.tasks = [];
+  state.tasksLoading = true;
+  state.taskQuery = "";
+  state.notifyReady = false;
+  state.notifySeqs = {};
+  restoreDraft("");
+  renderAll();
+  try {
+    await Promise.all([refreshTasks(), mode === "code" ? refreshGitHubConnection() : Promise.resolve()]);
+  } catch (error) {
+    showBanner(error.message);
+  }
+}
+
+function codeNeedsGitHub() {
+  return state.mode === "code" && state.github?.connected !== true;
+}
+
+function setGitHubConnection(data) {
+  if (state.github?.account?.login !== data?.account?.login || !data?.connected) {
+    state.projectRepository = "";
+    state.repositories = [];
+    state.repositoryLoadVersion += 1;
+    state.repositoriesLoading = false;
+    document.getElementById("project-menu").hidePopover();
+  }
+  state.githubRevision += 1;
+  state.github = { ...data, connected: data?.connected === true, oauth_available: data?.oauth_available === true };
+  state.githubError = "";
+  if (codeNeedsGitHub() && state.currentId && !state.creating) goHome();
+  renderGitHubGate();
+  renderComposer();
+}
+
+function refreshGitHubConnection() {
+  if (state.githubRequest) return state.githubRequest;
+  const revision = state.githubRevision;
+  state.githubError = "";
+  const request = (async () => {
+    try {
+      const data = await gitHubAPI();
+      if (revision === state.githubRevision) setGitHubConnection(data);
+    } catch (error) {
+      if (revision === state.githubRevision) {
+        state.github = null;
+        state.githubError = error.message;
+        if (codeNeedsGitHub() && state.currentId && !state.creating) goHome();
+      }
+    } finally {
+      if (state.githubRequest === request) state.githubRequest = null;
+      renderGitHubGate();
+      renderComposer();
+    }
+  })();
+  state.githubRequest = request;
+  renderGitHubGate();
+  return request;
+}
+
+async function ensureCodeAccess() {
+  if (state.mode !== "code") return true;
+  if (!state.github) await refreshGitHubConnection();
+  return !codeNeedsGitHub();
+}
+
+async function startGitHubAuthorization() {
+  const result = await gitHubAPI("/api/me/github/oauth", { method: "POST" });
+  const target = new URL(result.url);
+  if (target.origin !== "https://github.com" || target.pathname !== "/login/oauth/authorize") throw new Error("GitHub 授权地址无效");
+  window.location.assign(target.href);
+}
+
+async function gitHubAPI(path = "/api/me/github", options = {}) {
+  const signal = AbortSignal.timeout(15000);
+  try {
+    return await api(path, { ...options, cache: "no-store", signal });
+  } catch (error) {
+    if (signal.aborted) throw new Error("GitHub 请求超时，请重试。");
+    throw error;
+  }
+}
+
+function renderGitHubGate() {
+  const needed = codeNeedsGitHub();
+  const gate = document.getElementById("github-code-gate");
+  document.getElementById("workspace").classList.toggle("needs-github", needed);
+  gate.hidden = !needed;
+  document.querySelector("#split > .chat").inert = needed;
+  const loading = !state.github && !state.githubError;
+  gate.setAttribute("aria-busy", String(loading || state.githubConnecting));
+  const connect = document.getElementById("github-code-connect");
+  connect.disabled = loading || state.githubConnecting || (state.github && !state.github.oauth_available && !state.githubError);
+  connect.textContent = state.githubConnecting ? "正在连接…" : loading ? "正在检查…" : state.githubError ? "重试" : "连接";
+  document.getElementById("github-code-status").textContent = state.githubError || (state.github && !state.github.oauth_available ? "GitHub 连接暂不可用，请稍后重试。" : "");
+}
+
+document.getElementById("github-code-connect").addEventListener("click", async () => {
+  if (state.githubConnecting) return;
+  if (state.githubError) { await refreshGitHubConnection(); return; }
+  state.githubConnecting = true;
+  renderGitHubGate();
+  try { await startGitHubAuthorization(); }
+  catch (error) {
+    state.githubConnecting = false;
+    state.githubError = error.message;
+    renderGitHubGate();
+  }
+});
+
+function renderCodeTools() {
+  const tools = document.getElementById("code-composer-tools");
+  tools.hidden = state.mode !== "code" || codeNeedsGitHub();
+  tools.inert = tools.hidden;
+  const repository = state.currentId ? state.task?.repository || "" : state.projectRepository;
+  const trigger = document.getElementById("project-trigger");
+  document.getElementById("project-label").textContent = repository || "选择项目";
+  trigger.title = repository ? "当前项目：" + repository : "选择要修改的 GitHub 仓库";
+  trigger.classList.toggle("has-project", Boolean(repository));
+  trigger.disabled = Boolean(state.loadingTaskId || state.creating || state.sending || state.busy || state.repositorySaving);
+  document.getElementById("code-files").disabled = Boolean(state.loadingTaskId || state.creating || state.uploading);
+  document.getElementById("code-computer").disabled = Boolean(state.loadingTaskId);
+  if (tools.hidden || trigger.disabled) document.getElementById("project-menu").hidePopover();
+}
+
+function positionProjectMenu() {
+  const menu = document.getElementById("project-menu");
+  if (!menu.matches(":popover-open")) return;
+  const rect = document.getElementById("project-trigger").getBoundingClientRect();
+  menu.style.width = Math.min(380, window.innerWidth - 24) + "px";
+  menu.style.left = Math.max(12, Math.min(rect.left, window.innerWidth - menu.offsetWidth - 12)) + "px";
+  const above = rect.top - 16;
+  const below = window.innerHeight - rect.bottom - 16;
+  const openAbove = above >= below;
+  menu.style.transformOrigin = openAbove ? "bottom left" : "top left";
+  menu.style.maxHeight = Math.max(120, Math.min(440, openAbove ? above : below)) + "px";
+  menu.style.top = openAbove ? "auto" : rect.bottom + 8 + "px";
+  menu.style.bottom = openAbove ? window.innerHeight - rect.top + 8 + "px" : "auto";
+}
+
+function renderRepositories() {
+  const list = document.getElementById("project-list");
+  const query = document.getElementById("project-search").value.trim().toLowerCase();
+  const selected = state.currentId ? state.task?.repository : state.projectRepository;
+  const matches = state.repositories.filter(repo => repo.full_name.toLowerCase().includes(query));
+  list.setAttribute("aria-busy", String(state.repositoriesLoading));
+  list.replaceChildren();
+  const option = (name, label, isPrivate = false) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "project-option";
+    button.setAttribute("aria-pressed", String((selected || "") === name));
+    button.disabled = state.repositorySaving;
+    button.title = label;
+    button.setAttribute("aria-label", label + (isPrivate ? "，私有仓库" : ""));
+    const title = document.createElement("span");
+    title.textContent = label;
+    button.append(title);
+    if (isPrivate) {
+      const lock = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      lock.classList.add("project-lock");
+      lock.setAttribute("viewBox", "0 0 20 20");
+      lock.setAttribute("fill", "none");
+      lock.setAttribute("aria-hidden", "true");
+      lock.innerHTML = '<rect x="4.5" y="8.5" width="11" height="8" rx="2" stroke="currentColor" stroke-width="1.5"/><path d="M7 8.5v-3a3 3 0 0 1 6 0v3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>';
+      button.append(lock);
+    }
+    button.addEventListener("click", () => selectRepository(name));
+    list.append(button);
+  };
+  if (!query) option("", "不选择项目");
+  for (const repo of matches) option(repo.full_name, repo.full_name, repo.private);
+  if (state.repositoriesLoading) {
+    const skeleton = document.createElement("div");
+    skeleton.className = "project-skeleton";
+    skeleton.setAttribute("aria-hidden", "true");
+    for (let index = 0; index < (state.repositoryPage ? 2 : 4); index += 1) {
+      const row = document.createElement("div");
+      row.className = "project-skeleton-row";
+      const bar = document.createElement("span");
+      bar.className = "skeleton-bar";
+      row.append(bar);
+      skeleton.append(row);
+    }
+    list.append(skeleton);
+  }
+  const status = document.getElementById("project-status");
+  status.classList.toggle("visually-hidden", state.repositoriesLoading);
+  status.textContent = state.repositoriesError || (state.repositoriesLoading ? "正在加载仓库…" : matches.length ? "" : query ? "没有匹配的仓库。" : "没有可修改的仓库，请检查 GitHub 授权。");
+  const more = document.getElementById("project-more");
+  more.hidden = state.repositoriesLoading || (!state.repositoriesError && !state.repositoriesMore);
+  more.disabled = state.repositoriesLoading || state.repositorySaving;
+  more.textContent = state.repositoriesError ? "重试" : "加载更多仓库";
+  positionProjectMenu();
+}
+
+async function loadRepositories(reset = false) {
+  if (state.repositoriesLoading && !reset) return;
+  const version = ++state.repositoryLoadVersion;
+  if (reset) { state.repositories = []; state.repositoryPage = 0; state.repositoriesMore = false; }
+  state.repositoriesLoading = true;
+  state.repositoriesError = "";
+  renderRepositories();
+  try {
+    const page = state.repositoryPage + 1;
+    const data = await gitHubAPI("/api/me/github/repositories?page=" + page);
+    if (version !== state.repositoryLoadVersion) return;
+    const repos = new Map(state.repositories.map(repo => [repo.full_name, repo]));
+    for (const repo of data.repositories || []) repos.set(repo.full_name, repo);
+    state.repositories = [...repos.values()];
+    state.repositoryPage = page;
+    state.repositoriesMore = data.has_more === true;
+  } catch (error) {
+    if (version === state.repositoryLoadVersion) state.repositoriesError = error.message;
+  } finally {
+    if (version === state.repositoryLoadVersion) { state.repositoriesLoading = false; renderRepositories(); }
+  }
+}
+
+async function selectRepository(repository) {
+  if (state.repositorySaving || state.busy || state.sending || state.creating || state.loadingTaskId) return;
+  const taskId = state.currentId;
+  const mode = state.mode;
+  state.repositorySaving = true;
+  renderRepositories();
+  renderComposer();
+  try {
+    if (taskId) {
+      const data = await api("/api/tasks/" + taskId + "/repository", {
+        method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ repository }),
+      });
+      if (state.currentId === taskId) state.task = { ...state.task, ...data.task };
+      const item = state.tasks.find(task => task.id === taskId);
+      if (item) Object.assign(item, data.task);
+      renderTasks();
+    } else if (!state.currentId && mode === state.mode) state.projectRepository = repository;
+    document.getElementById("project-menu").hidePopover();
+  } catch (error) { showBanner(error.message); }
+  finally { state.repositorySaving = false; renderComposer(); renderRepositories(); }
+}
+
+document.getElementById("project-menu").addEventListener("toggle", event => {
+  document.getElementById("project-trigger").setAttribute("aria-expanded", String(event.newState === "open"));
+  if (event.newState !== "open") return;
+  document.getElementById("project-search").value = "";
+  positionProjectMenu();
+  void loadRepositories(true);
+  document.getElementById("project-search").focus();
+});
+document.getElementById("project-search").addEventListener("input", renderRepositories);
+document.getElementById("project-more").addEventListener("click", () => loadRepositories());
+window.addEventListener("resize", positionProjectMenu);
+document.getElementById("code-files").addEventListener("click", () => chooseFiles("composer"));
+document.getElementById("code-computer").addEventListener("click", toggleComputer);
+
+function homeDraftID(id) {
+  return id || (state.mode === "code" ? "home:code" : "");
+}
+
 function readStoredJSON(key, fallback) {
   const raw = storageGet(key);
   if (!raw) return fallback;
@@ -168,11 +489,11 @@ function writeStoredJSON(key, value) {
 }
 
 function draftKey(id) {
-  return draftPrefix + (id || "home");
+  return draftPrefix + (homeDraftID(id) || "home");
 }
 
 function historyKey(id) {
-  return historyPrefix + (id || "home");
+  return historyPrefix + (homeDraftID(id) || "home");
 }
 
 function seenKey(id) {
@@ -276,6 +597,214 @@ bindModelPicker();
 bindSidebar();
 bindAccountMenu();
 bindLogoutConfirmation();
+document.getElementById("settings-trigger").addEventListener("click", () => openSettings());
+document.getElementById("quota-notice-usage").addEventListener("click", () => openSettings("usage"));
+bindPasswordSecurityReminder();
+
+function bindPasswordSecurityReminder() {
+  const dialog = document.getElementById("password-security-dialog");
+  const skip = document.getElementById("password-security-skip");
+  const change = document.getElementById("password-security-change");
+  // Require an explicit choice; neither the backdrop nor Escape dismisses it.
+  dialog.addEventListener("cancel", (event) => event.preventDefault());
+  skip.addEventListener("click", () => {
+    dialog.close();
+    prompt.focus({ preventScroll: true });
+  });
+  change.addEventListener("click", () => {
+    dialog.close();
+    openSettings("account", "password");
+  });
+}
+
+let passwordHomeCheckVersion = 0;
+
+async function showPasswordSecurityReminder(refresh = false) {
+  const version = ++passwordHomeCheckVersion;
+  if (refresh) {
+    try {
+      const account = await api("/api/me");
+      if (version !== passwordHomeCheckVersion) return;
+      state.account = account;
+      renderAccount();
+    } catch (error) {
+      if (error.status === 401) return;
+      // Keep a known reminder eligible while the connection is unavailable.
+    }
+  }
+  if (version !== passwordHomeCheckVersion || state.currentId || state.loadingTaskId || state.creating) return;
+  if (state.account?.password_upgrade_required === true) {
+    const dialog = document.getElementById("password-security-dialog");
+    if (!dialog.open) dialog.showModal();
+  }
+}
+
+function settingsStorageKey() {
+  return "mika-settings:" + state.account.id;
+}
+
+function applyPreferences() {
+  document.getElementById("home-examples").hidden = !preferences.showExamples;
+  prompt.title = preferences.enterToSend
+    ? "Enter 发送，Shift+Enter 换行。文件可拖到这里，也可以直接粘贴截图。"
+    : "Ctrl / ⌘ + Enter 发送，Enter 换行。文件可拖到这里，也可以直接粘贴截图。";
+  const shortcutKeys = document.getElementById("shortcut-send-keys");
+  if (shortcutKeys) shortcutKeys.innerHTML = preferences.enterToSend
+    ? "<kbd>Enter</kbd> / <kbd>Shift</kbd> + <kbd>Enter</kbd>"
+    : "<kbd>Ctrl</kbd>/<kbd>⌘</kbd> + <kbd>Enter</kbd> / <kbd>Enter</kbd>";
+}
+
+function renderSettings() {
+  loadedPanels.get("settings")?.renderSettings();
+}
+
+function loadPanelStyle(name) {
+  if (panelStyles.has(name)) return panelStyles.get(name);
+  const request = new Promise((resolve, reject) => {
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = "/panels/" + name + ".css?v=" + encodeURIComponent(panelAssetVersion);
+    const fail = () => {
+      clearTimeout(timer);
+      link.remove();
+      panelStyles.delete(name);
+      reject(new Error("页面样式加载失败"));
+    };
+    const timer = setTimeout(fail, 15000);
+    link.onload = () => { clearTimeout(timer); resolve(); };
+    link.onerror = fail;
+    document.head.appendChild(link);
+  });
+  panelStyles.set(name, request);
+  return request;
+}
+
+function loadPanel(name) {
+  if (!["settings", "shortcuts"].includes(name)) return Promise.reject(new Error("未知页面"));
+  if (loadedPanels.has(name)) return Promise.resolve(loadedPanels.get(name));
+  if (panelRequests.has(name)) return panelRequests.get(name);
+  const request = (async () => {
+    const attempt = ++panelLoadAttempt;
+    let timer;
+    const [html, module] = await Promise.race([
+      Promise.all([
+        fetch("/panels/" + name + ".html?v=" + encodeURIComponent(panelAssetVersion), { signal: AbortSignal.timeout(15000) }).then(async response => {
+          if (!response.ok) throw new Error("页面内容加载失败");
+          return response.text();
+        }),
+        import("./panels/" + name + ".js?v=" + encodeURIComponent(panelAssetVersion) + "&attempt=" + attempt),
+        name === "settings" ? loadPanelStyle(name) : Promise.resolve(),
+      ]),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("页面加载超时")), 15000); }),
+    ]).finally(() => clearTimeout(timer));
+    const content = document.createElement("div");
+    content.dataset.lazyPanel = name;
+    content.innerHTML = html;
+    if (!content.querySelector(name === "settings" ? "#settings-dialog" : "#shortcut-help")) {
+      throw new Error("页面内容不完整");
+    }
+    document.body.appendChild(content);
+    try {
+      module.initialize();
+      mountSlots(content);
+      loadedPanels.set(name, module);
+      return module;
+    } catch (error) {
+      content.remove();
+      throw error;
+    }
+  })().finally(() => panelRequests.delete(name));
+  panelRequests.set(name, request);
+  return request;
+}
+
+function openSettings(section = "general", detail = "") {
+  return openLazyPanel("settings", section, detail);
+}
+
+function openLazyPanel(name, ...args) {
+  closeAccountMenu(true);
+  closeSidebar();
+  if (loadedPanels.has(name)) {
+    if (pendingPanelOpen) pendingPanelOpen.cancelled = true;
+    pendingPanelOpen = null;
+    document.getElementById("panel-loading-dialog").close();
+    loadedPanels.get(name).open(...args);
+    return Promise.resolve(true);
+  }
+  // Repeated clicks reuse the same download and the latest requested section.
+  if (pendingPanelOpen?.name === name && !pendingPanelOpen.cancelled && !pendingPanelOpen.failed) {
+    pendingPanelOpen.args = args;
+    return pendingPanelOpen.promise;
+  }
+  if (pendingPanelOpen) pendingPanelOpen.cancelled = true;
+  const opening = { name, args, cancelled: false, failed: false };
+  pendingPanelOpen = opening;
+  const dialog = document.getElementById("panel-loading-dialog");
+  const status = document.getElementById("panel-loading-status");
+  const retry = document.getElementById("panel-loading-retry");
+  const spinner = document.getElementById("panel-loading-spinner");
+  const skeleton = document.getElementById("settings-loading-skeleton");
+  const settingsLoading = name === "settings";
+  if (settingsLoading && !skeleton.hasChildNodes()) {
+    skeleton.appendChild(document.getElementById("settings-loading-template").content.cloneNode(true));
+  }
+  skeleton.hidden = !settingsLoading;
+  dialog.classList.toggle("is-settings-loading", settingsLoading);
+  dialog.classList.remove("has-error", "is-replacing-skeleton");
+  dialog.setAttribute("aria-label", settingsLoading ? "正在加载设置" : "加载页面");
+  status.textContent = name === "settings" ? "正在加载设置…" : "正在加载快捷键帮助…";
+  retry.hidden = true;
+  spinner.hidden = settingsLoading;
+  dialog.setAttribute("aria-busy", "true");
+  if (!dialog.open) dialog.showModal();
+  // Let the skeleton finish its one entrance even when the download is fast.
+  // The loaded page then takes its place at full opacity and scale.
+  const entrance = settingsLoading
+    ? Promise.all(dialog.getAnimations().map(animation => animation.finished.catch(() => {})))
+    : Promise.resolve();
+  opening.promise = Promise.all([loadPanel(name), entrance]).then(([module]) => {
+    if (opening.cancelled || pendingPanelOpen !== opening) return false;
+    pendingPanelOpen = null;
+    const settings = settingsLoading ? document.getElementById("settings-dialog") : null;
+    if (settings) {
+      dialog.classList.add("is-replacing-skeleton");
+      settings.classList.add("is-replacing-skeleton");
+    }
+    dialog.close();
+    module.open(...opening.args);
+    if (settings) {
+      // Commit the content swap before restoring transitions for future opens.
+      settings.getBoundingClientRect();
+      requestAnimationFrame(() => requestAnimationFrame(() => settings.classList.remove("is-replacing-skeleton")));
+    }
+    return true;
+  }).catch(() => {
+    if (opening.cancelled || pendingPanelOpen !== opening) return false;
+    opening.failed = true;
+    dialog.classList.add("has-error");
+    spinner.hidden = true;
+    retry.hidden = false;
+    status.textContent = "加载失败，请检查网络后重试。";
+    dialog.setAttribute("aria-busy", "false");
+    return false;
+  });
+  return opening.promise;
+}
+
+document.getElementById("panel-loading-cancel").addEventListener("click", () => {
+  if (pendingPanelOpen) pendingPanelOpen.cancelled = true;
+  document.getElementById("panel-loading-dialog").close();
+});
+document.getElementById("panel-loading-dialog").addEventListener("cancel", () => {
+  if (pendingPanelOpen) pendingPanelOpen.cancelled = true;
+});
+document.getElementById("panel-loading-dialog").addEventListener("close", () => {
+  if (pendingPanelOpen && !document.getElementById("panel-loading-dialog").open) pendingPanelOpen.cancelled = true;
+});
+document.getElementById("panel-loading-retry").addEventListener("click", () => {
+  if (pendingPanelOpen) openLazyPanel(pendingPanelOpen.name, ...pendingPanelOpen.args);
+});
 
 function bindLogoutConfirmation() {
   const dialog = document.getElementById("logout-dialog");
@@ -289,7 +818,8 @@ function bindLogoutConfirmation() {
   document.getElementById("logout-cancel").addEventListener("click", () => dialog.close());
   dialog.addEventListener("close", () => {
     const trigger = document.getElementById("account-trigger");
-    const target = trigger.getClientRects().length ? trigger : document.getElementById("sidebar-toggle");
+    const target = window.matchMedia("(max-width: 800px)").matches && !document.getElementById("sidebar-drawer").open
+      ? document.getElementById("sidebar-toggle") : trigger;
     target.focus({ preventScroll: true });
   });
   dialog.addEventListener("click", (event) => {
@@ -379,14 +909,17 @@ function bindSidebar() {
   const sidebar = document.getElementById("sidebar");
   const drawer = document.getElementById("sidebar-drawer");
   const toggle = document.getElementById("sidebar-toggle");
+  const modeSwitch = document.querySelector(".home-mode-switch");
   const mobile = window.matchMedia("(max-width: 800px)");
 
   function syncLayout() {
     if (mobile.matches) {
       drawer.appendChild(sidebar);
+      document.querySelector(".mobile-bar").insertBefore(modeSwitch, document.getElementById("new-task-mobile"));
     } else {
       closeSidebar();
       document.querySelector(".app").prepend(sidebar);
+      document.getElementById("workspace").insertBefore(modeSwitch, document.getElementById("topbar"));
     }
   }
 
@@ -439,6 +972,40 @@ function bindModelPicker() {
   const menu = document.getElementById("model-menu");
   const value = document.getElementById("model-value");
   const options = [...menu.querySelectorAll("[role='option']")];
+  const composer = document.getElementById("composer");
+  const glow = composer.querySelector(".ultra-composer-glow");
+  const glowPath = glow.querySelector(".ultra-shadow-path");
+  const reducedGlowMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+  let glowTimeout;
+
+  function resizeGlowPath() {
+    const width = composer.clientWidth;
+    const height = composer.clientHeight;
+    if (!width || !height) return;
+    const radius = parseFloat(getComputedStyle(composer).borderTopLeftRadius);
+    // Give the native SVG blur real viewport space on every side.
+    glow.setAttribute("viewBox", `-32 -32 ${width + 64} ${height + 64}`);
+    glow.querySelectorAll(".ultra-shadow-path, .ultra-shadow-mask-inner").forEach((rect) => {
+      rect.setAttribute("width", width);
+      rect.setAttribute("height", height);
+      rect.setAttribute("rx", radius);
+    });
+    // The transparent bounds also keep WebKit's masked group from clipping
+    // the filter output to the unblurred stroke's bounding box.
+    glow.querySelectorAll("filter, mask, .ultra-shadow-mask-outer, .ultra-shadow-bounds").forEach((rect) => {
+      rect.setAttribute("width", width + 64);
+      rect.setAttribute("height", height + 64);
+    });
+  }
+
+  const syncGlowMotion = () => {
+    if (reducedGlowMotion.matches) glow.pauseAnimations();
+    else glow.unpauseAnimations();
+  };
+  new ResizeObserver(resizeGlowPath).observe(composer);
+  resizeGlowPath();
+  reducedGlowMotion.addEventListener("change", syncGlowMotion);
+  syncGlowMotion();
   let activeIndex = 0;
   const isOpen = () => menu.matches(":popover-open");
 
@@ -449,8 +1016,39 @@ function bindModelPicker() {
     options[activeIndex].scrollIntoView({ block: "nearest" });
   }
 
+  function hideGlow() {
+    // Wipe a completed outline from the opposite end. An interrupted entry
+    // can retract directly without briefly drawing the rest of the outline.
+    const offset = parseFloat(getComputedStyle(glowPath).strokeDashoffset);
+    composer.classList.toggle("is-ultra-glow-exiting", offset <= 0);
+    composer.classList.remove("is-ultra-glowing");
+  }
+
   function syncSelection() {
     value.textContent = modelSelect.selectedOptions[0].textContent;
+    const isUltra = selectedModel() === "gpt-6.1-sol";
+    const wasUltra = composer.classList.contains("is-ultra");
+    value.classList.toggle("is-ultra", isUltra);
+    composer.classList.toggle("is-ultra", isUltra);
+    if (isUltra !== wasUltra) {
+      clearTimeout(glowTimeout);
+      if (isUltra) {
+        if (getComputedStyle(glow).visibility === "hidden") {
+          glowPath.style.transition = "none";
+          composer.classList.remove("is-ultra-glow-exiting");
+          // Restore the entry endpoint while invisible before drawing again.
+          void getComputedStyle(glowPath).strokeDashoffset;
+          glowPath.style.transition = "";
+        } else {
+          composer.classList.remove("is-ultra-glow-exiting");
+        }
+        composer.classList.add("is-ultra-glowing");
+        const entryDuration = reducedGlowMotion.matches ? 0 : 900;
+        glowTimeout = setTimeout(hideGlow, entryDuration + 800);
+      } else {
+        hideGlow();
+      }
+    }
     options.forEach((option) => option.setAttribute("aria-selected", String(option.dataset.model === selectedModel())));
   }
 
@@ -494,6 +1092,7 @@ function bindModelPicker() {
   modelSelect.addEventListener("change", () => {
     rememberModel(selectedModel());
     syncSelection();
+    renderComposer();
   });
   trigger.addEventListener("click", (event) => {
     event.preventDefault();
@@ -585,7 +1184,14 @@ document.getElementById("tab-files").addEventListener("click", () => setComputer
 document.getElementById("play-prev").addEventListener("click", showPreviousStep);
 document.getElementById("play-toggle").addEventListener("click", togglePlayback);
 document.getElementById("play-range").addEventListener("input", scrubStep);
-document.getElementById("transcript").addEventListener("scroll", () => renderJump());
+document.getElementById("transcript").addEventListener("scroll", () => {
+  renderJump();
+  const transcript = document.getElementById("transcript");
+  if (transcript.scrollTop < 120 && transcript.scrollHeight > transcript.clientHeight &&
+      state.historyBefore && !state.historyRequest && !state.historyError && !state.loadingTaskId) {
+    loadOlderHistory();
+  }
+});
 new ResizeObserver(scheduleMessageCopyPositions).observe(document.getElementById("transcript"));
 document.getElementById("transcript").addEventListener("load", scheduleMessageCopyPositions, true);
 window.addEventListener("resize", scheduleMessageCopyPositions);
@@ -598,7 +1204,8 @@ document.getElementById("composer").addEventListener("submit", (event) => {
 });
 document.getElementById("stop-turn").addEventListener("click", stopTurn);
 prompt.addEventListener("keydown", (event) => {
-  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing
+      && (preferences.enterToSend || event.ctrlKey || event.metaKey)) {
     event.preventDefault();
     if (prompt.value.trim() || state.pending.length) sendMessage();
     return;
@@ -677,7 +1284,16 @@ async function boot() {
     showBanner(error.message);
   }
   renderAccount();
+  if (state.mode === "code") await refreshGitHubConnection();
+  if (state.account?.id) {
+    const saved = readStoredJSON(settingsStorageKey(), {});
+    for (const key of Object.keys(preferences)) {
+      if (typeof saved[key] === "boolean") preferences[key] = saved[key];
+    }
+  }
+  applyPreferences();
   await refreshHealth();
+  await refreshUsage();
   try {
     await refreshTasks();
   } catch (error) {
@@ -685,13 +1301,25 @@ async function boot() {
   }
   renderAll();
   window.setInterval(tick, 10000);
+  const githubReturn = new URL(location.href);
+  const githubOutcome = githubReturn.searchParams.get("github");
+  if (githubOutcome && state.mode === "code") {
+    githubReturn.searchParams.delete("github");
+    history.replaceState(null, "", githubReturn.pathname + githubReturn.search + githubReturn.hash);
+    if (githubOutcome !== "connected") {
+      state.githubError = githubOutcome === "denied" ? "已取消 GitHub 授权，请连接后使用编程。" : "GitHub 授权未完成，请重试。";
+      renderGitHubGate();
+    }
+  } else if (githubOutcome) openSettings("connections");
 }
 
 async function tick() {
   if (state.tickBusy) return;
   state.tickBusy = true;
   try {
+    if (state.mode === "code") await refreshGitHubConnection();
     await refreshHealth();
+    await refreshUsage();
     try {
       await refreshTasks();
     } catch (error) {
@@ -727,6 +1355,12 @@ async function api(path, options, captchaAttempt = false) {
     throw error;
   }
   if (!response.ok) {
+    if (response.status === 429 && data?.code === "quota_exceeded") {
+      updateUsage(data.usage, data.blocked_kind || "weekly");
+    }
+    if (response.status === 403 && data?.code === "email_verification_required") {
+      window.location.assign("/verify-email");
+    }
     if (response.status === 429 && data?.code === "captcha_required" &&
         options?.method === "POST" && /^\/api\/tasks\/[^/]+\/messages$/.test(path) && !captchaAttempt) {
       const token = await window.verifyMessageCaptcha();
@@ -742,6 +1376,73 @@ async function api(path, options, captchaAttempt = false) {
   return data;
 }
 
+function updateUsage(usage, rejectedKind = "") {
+  if (!usage?.windows?.length || !Number.isFinite(Date.parse(usage.server_now))) return;
+  if (state.usage && Date.parse(usage.server_now) < Date.parse(state.usage.server_now)) return;
+  if (!usage.windows.every(window => Number.isFinite(window.limit) && window.limit > 0 && Number.isFinite(window.used) && Number.isFinite(window.reserved)
+      && (!window.resets_at || Number.isFinite(Date.parse(window.resets_at))))) return;
+  state.usage = usage;
+  state.usageReceivedAt = performance.now();
+  state.quotaRejectedKind = rejectedKind;
+  renderComposer();
+}
+
+async function refreshUsage() {
+  try {
+    updateUsage(await api("/api/usage"));
+  } catch {
+    // Writes are checked again by the server. Keep the previous snapshot
+    // through transient failures so offline refreshes cannot unlock a limit.
+  }
+}
+
+function blockedQuotaWindow() {
+  if (selectedModel() === "iceman-contributor-free") return null;
+  if (!state.usage) return null;
+  const now = Date.parse(state.usage.server_now) + performance.now() - state.usageReceivedAt;
+  const windows = state.usage.windows.filter(window =>
+    (!window.resets_at || Date.parse(window.resets_at) > now) &&
+    (window.used + window.reserved >= window.limit || window.kind === state.quotaRejectedKind));
+  return windows.sort((a, b) => (Date.parse(b.resets_at) || 0) - (Date.parse(a.resets_at) || 0))[0] || null;
+}
+
+function renderQuotaNotice() {
+  const window = blockedQuotaWindow();
+  const notice = document.getElementById("quota-notice");
+  notice.hidden = !window;
+  if (window) {
+    const period = window.kind === "five_hour" ? "5 小时" : "每周";
+    const occupied = window.used < window.limit && window.reserved > 0;
+    document.getElementById("quota-notice-title").textContent = occupied
+      ? `Mika ${period}使用额度暂时占用`
+      : `Mika ${period}使用额度已用完`;
+    const reset = window.resets_at ? new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(window.resets_at)) : "";
+    document.getElementById("quota-notice-description").textContent = occupied
+      ? "当前任务正在使用额度，任务结束后将更新可用状态。可切换至 Lite 继续使用，不消耗额度。"
+      : reset
+      ? `你的使用额度将于 ${reset} 重置。可切换至 Lite 继续使用，不消耗额度。`
+      : "可切换至 Lite 继续使用，不消耗额度，或查看使用情况。";
+  }
+  for (const id of ["new-task", "new-task-mobile"]) {
+    const button = document.getElementById(id);
+    button.disabled = state.creating || Boolean(window);
+    button.title = window ? "使用额度不足，暂时无法新建对话" : "新建任务";
+  }
+}
+
+function handleRequestError(error) {
+  if (error.payload?.code === "github_connection_required") {
+    setGitHubConnection({ ...state.github, connected: false });
+    clearBanner();
+    renderAll();
+  } else if (error.payload?.code === "quota_exceeded") {
+    clearBanner();
+    renderQuotaNotice();
+  } else {
+    showBanner(error.message);
+  }
+}
+
 async function refreshHealth() {
   try {
     state.health = await api("/api/health");
@@ -754,28 +1455,39 @@ async function refreshHealth() {
 }
 
 async function refreshTasks(options) {
-  const data = await api("/api/tasks");
-  state.tasks = data.tasks || [];
-  if (state.currentId) {
-    const current = state.tasks.find((task) => task.id === state.currentId);
-    if (current) state.task = Object.assign({}, state.task, current);
-  }
-  detectFinishNotifications();
-  if (!options || options.render !== false) {
-    renderTasks();
-    renderHeader();
+  const mode = state.mode;
+  const version = ++taskRefreshVersion;
+  try {
+    const data = await api("/api/tasks?mode=" + mode);
+    if (mode !== state.mode || version !== taskRefreshVersion) return;
+    state.tasks = (data.tasks || []).filter((task) => (task.mode || "work") === mode);
+    state.tasks.forEach(reconcileTaskSeen);
+    if (state.currentId) {
+      const current = state.tasks.find((task) => task.id === state.currentId);
+      if (current) state.task = Object.assign({}, state.task, current);
+    }
+    detectFinishNotifications();
+  } finally {
+    if (mode === state.mode && version === taskRefreshVersion) {
+      const wasLoading = state.tasksLoading;
+      state.tasksLoading = false;
+      if (wasLoading || !options || options.render !== false) {
+        renderTasks();
+        renderHeader();
+      }
+    }
   }
 }
 
 function stashDraft() {
   if (state.carrying) return;
   const key = state.currentId || "";
-  drafts[key] = { text: prompt.value, files: state.pending.slice() };
+  drafts[homeDraftID(key)] = { text: prompt.value, files: state.pending.slice() };
   saveDraftToStorage(key);
 }
 
 function restoreDraft(key) {
-  const draft = drafts[key];
+  const draft = drafts[homeDraftID(key)];
   let text = "";
   let files = [];
   if (draft) {
@@ -803,6 +1515,7 @@ function goHome() {
   state.currentId = "";
   state.task = null;
   state.events = [];
+  resetHistory();
   state.queue = [];
   state.busy = false;
   state.filePath = "";
@@ -821,10 +1534,14 @@ function goHome() {
   restoreDraft("");
   renderAll();
   prompt.focus();
+  showPasswordSecurityReminder(true);
 }
 
 async function createTask() {
   if (state.creating) return false;
+  if (!await ensureCodeAccess()) return false;
+  if (state.creating) return false;
+  if (blockedQuotaWindow()) { renderQuotaNotice(); return false; }
   state.carrying = { text: prompt.value, files: state.pending.slice() };
   prompt.value = "";
   state.pending = [];
@@ -836,14 +1553,14 @@ async function createTask() {
     const data = await api("/api/tasks", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: "{}",
+      body: JSON.stringify({ mode: state.mode, model: selectedModel(), repository: state.mode === "code" ? state.projectRepository : "" }),
     });
     clearBanner();
     await refreshTasks();
     await openTask(data.task.id);
     return true;
   } catch (error) {
-    showBanner(error.message);
+    handleRequestError(error);
     await refreshTasks();
     if (error.payload && error.payload.task) await openTask(error.payload.task.id);
     return false;
@@ -863,6 +1580,7 @@ async function createTask() {
 }
 
 async function openTask(id) {
+  if (!await ensureCodeAccess()) return;
   closeSidebar();
   try {
     await loadTask(id);
@@ -892,10 +1610,16 @@ async function loadTask(id) {
     throw error;
   }
   if (version !== taskLoadVersion) return;
+  if ((data.task.mode || "work") !== state.mode) {
+    state.loadingTaskId = "";
+    renderAll();
+    if (previous) openStream(previous, state.lastSeq);
+    throw new Error("这个聊天属于另一个模式，请先切换模式");
+  }
   state.loadingTaskId = "";
   if (carried) {
     drafts[id] = carried;
-    delete drafts[""];
+    delete drafts[homeDraftID("")];
     storageRemove(draftKey(""));
     state.carrying = null;
   }
@@ -913,28 +1637,97 @@ async function loadTask(id) {
   transcriptSig = "";
   state.task = data.task;
   state.events = data.events || [];
+  state.filesDirty = true;
+  state.fileRevision += 1;
+  state.fileRequest = null;
+  resetHistory(data.history_before);
   state.queue = JSON.parse(state.events.findLast((event) => event.type === "queue")?.text || "[]");
   state.busy = Boolean(data.busy);
   state.lastSeq = state.events.reduce((max, event) => Math.max(max, event.seq || 0), 0);
-  markSeen(id, Math.max(state.lastSeq, Number(state.task && state.task.last_seq) || 0));
+  reconcileTaskSeen(state.task);
+  if (document.visibilityState === "visible") markSeen(id, state.lastSeq);
   followLatestTool(false);
   if (carried || previous !== id) restoreDraft(id);
   renderAll();
-  await loadFiles("");
-  if (version !== taskLoadVersion) return;
+  const transcript = document.getElementById("transcript");
+  transcript.scrollTop = transcript.scrollHeight;
   openStream(id, state.lastSeq);
   if (state.task && state.task.title_auto !== false && titleReady(state.events)) {
     requestTitle(id);
   }
-  try {
-    await flushPending();
-  } catch (error) {
-    showBanner(error.message);
+}
+
+function resetHistory(before = "") {
+  state.historyBefore = before || "";
+  state.historyRequest = null;
+  state.historyError = false;
+}
+
+function loadOlderHistory() {
+  if (state.historyRequest) return state.historyRequest;
+  if (!state.currentId || !state.historyBefore || state.loadingTaskId) return Promise.resolve(false);
+  const id = state.currentId;
+  const version = taskLoadVersion;
+  const before = state.historyBefore;
+  state.historyError = false;
+  const request = (async () => {
+    // Yield once so the request identity is installed before updating the UI.
+    await Promise.resolve();
+    renderConversation();
+    try {
+      const data = await api("/api/tasks/" + id + "/history?before=" + encodeURIComponent(before));
+      if (version !== taskLoadVersion || state.currentId !== id) return false;
+      const transcript = document.getElementById("transcript");
+      const viewportTop = transcript.getBoundingClientRect().top;
+      const anchor = [...transcript.children].find(node => node._conversationKey &&
+        !node.classList.contains("history-load") && node.getBoundingClientRect().bottom > viewportTop);
+      const anchorTop = anchor?.getBoundingClientRect().top;
+      const oldHeight = transcript.scrollHeight;
+      const oldTop = transcript.scrollTop;
+      const older = data.events || [];
+      if (data.history_before && data.history_before === before) throw new Error("历史记录加载未能继续，请重试");
+      state.events = older.concat(state.events);
+      state.historyBefore = data.history_before || "";
+      if (state.selectedStep >= 0) state.selectedStep += older.filter(event => event.type === "tool_call").length;
+      state.historyRequest = null;
+      state.holdTranscript = true;
+      renderConversation();
+      if (anchor?.isConnected) transcript.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
+      else transcript.scrollTop = oldTop + transcript.scrollHeight - oldHeight;
+      renderComputer();
+      renderJump();
+      return true;
+    } catch (error) {
+      if (version !== taskLoadVersion || state.currentId !== id) return false;
+      state.historyError = true;
+      return false;
+    } finally {
+      if (state.historyRequest === request) {
+        state.historyRequest = null;
+        state.holdTranscript = true;
+        renderConversation();
+      }
+    }
+  })();
+  state.historyRequest = request;
+  return request;
+}
+
+async function ensureFullHistory() {
+  const id = state.currentId;
+  const version = taskLoadVersion;
+  while (state.historyBefore && state.currentId === id && version === taskLoadVersion && !state.loadingTaskId) {
+    if (!await loadOlderHistory()) {
+      if (state.currentId === id && version === taskLoadVersion) showBanner("历史记录加载失败，请重试");
+      return false;
+    }
   }
+  return state.currentId === id && version === taskLoadVersion && !state.loadingTaskId;
 }
 
 async function resumeTask() {
   if (!state.currentId) return;
+  if (!await ensureCodeAccess()) return;
   showBanner("正在恢复容器。");
   try {
     await api("/api/tasks/" + state.currentId + "/resume", { method: "POST" });
@@ -942,7 +1735,7 @@ async function resumeTask() {
     await refreshTasks();
     await openTask(state.currentId);
   } catch (error) {
-    showBanner(error.message);
+    handleRequestError(error);
   }
 }
 
@@ -962,6 +1755,7 @@ async function deleteTask() {
   state.currentId = "";
   state.task = null;
   state.events = [];
+  resetHistory();
   state.pendingUser = "";
   state.queue = [];
   state.selectedStep = -1;
@@ -976,6 +1770,10 @@ async function deleteTask() {
   storageRemove(draftKey(id));
   storageRemove(historyKey(id));
   storageRemove(seenKey(id));
+  seenSeqs.delete(id);
+  const readSync = seenSync.get(id);
+  if (readSync?.timer) window.clearTimeout(readSync.timer);
+  seenSync.delete(id);
   await refreshTasks();
   renderAll();
 }
@@ -997,11 +1795,14 @@ async function stopTurn() {
 }
 
 async function sendMessage() {
+  if (state.repositorySaving) return;
+  if (!await ensureCodeAccess()) return;
   const draftText = prompt.value;
   const content = prompt.value.trim();
   const hadFiles = state.pending.length > 0;
   if (state.loadingTaskId || state.creating || state.uploading || state.sending) return;
   if (!content && !hadFiles) return;
+  if (blockedQuotaWindow()) { renderQuotaNotice(); return; }
   if (!state.currentId) {
     const created = await createTask();
     if (!created || !state.currentId) return;
@@ -1031,6 +1832,7 @@ async function sendMessage() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ content, model: selectedModel() }),
     });
+    void refreshUsage();
     pushHistory(taskId, content);
     if (state.currentId === taskId && prompt.value === draftText) {
       prompt.value = "";
@@ -1045,7 +1847,7 @@ async function sendMessage() {
       state.pendingUser = "";
       state.busy = error.status === 409 || state.events.findLast((event) => ["user", "done"].includes(event.type))?.type === "user";
     }
-    showBanner(error.message);
+    handleRequestError(error);
   } finally {
     state.sending = false;
     renderConversation();
@@ -1053,7 +1855,7 @@ async function sendMessage() {
   }
 }
 
-async function loadFiles(path) {
+function loadFiles(path) {
   const taskId = state.currentId;
   const version = taskLoadVersion;
   if (!state.currentId) {
@@ -1061,20 +1863,44 @@ async function loadFiles(path) {
     state.fileList = null;
     state.preview = null;
     renderFiles({ path: "", entries: [] });
-    return;
+    return Promise.resolve();
   }
-  try {
-    const query = path ? "?path=" + encodeURIComponent(path) : "";
-    const data = await api("/api/tasks/" + taskId + "/files" + query);
-    if (state.currentId !== taskId || version !== taskLoadVersion) return;
-    state.filePath = data.path || "";
-    state.fileCount = (data.entries || []).length;
-    renderFiles(data);
-  } catch (error) {
-    if (state.currentId !== taskId || version !== taskLoadVersion) return;
-    state.fileCount = null;
-    renderFiles({ path: "", entries: [], error: error.message });
+  path = path || "";
+  if (state.fileRequest?.taskId === taskId && state.fileRequest.path === path && state.fileRequest.version === version) {
+    return state.fileRequest.promise;
   }
+  const request = { taskId, version, path, revision: state.fileRevision };
+  state.fileRequest = request;
+  state.filePath = path;
+  renderFiles({ path, entries: [], loading: true });
+  const current = () => state.currentId === taskId && version === taskLoadVersion && state.fileRequest === request;
+  request.promise = (async () => {
+    try {
+      const query = path ? "?path=" + encodeURIComponent(path) : "";
+      const data = await api("/api/tasks/" + taskId + "/files" + query);
+      if (!current()) return;
+      state.filePath = data.path || "";
+      state.fileCount = (data.entries || []).length;
+      state.filesDirty = request.revision !== state.fileRevision;
+      renderFiles(data);
+    } catch (error) {
+      if (!current()) return;
+      state.fileCount = null;
+      state.filesDirty = false; // Leave retry to the refresh button.
+      renderFiles({ path, entries: [], error: error.message });
+    } finally {
+      if (current()) {
+        state.fileRequest = null;
+        if (state.filesDirty && state.computerOpen && state.computerTab === "files") void loadFiles(state.filePath);
+      }
+    }
+  })();
+  return request.promise;
+}
+
+function invalidateFiles() {
+  state.filesDirty = true;
+  state.fileRevision += 1;
 }
 
 function openStream(id, after) {
@@ -1092,9 +1918,9 @@ function openStream(id, after) {
     if (event.type === "done" || event.type === "error") {
       state.busy = false;
       settleTitle(id);
-      loadFiles(state.filePath);
+      invalidateFiles();
     }
-    if (event.type === "tool_result") loadFiles(state.filePath);
+    if (event.type === "tool_result") invalidateFiles();
     renderConversation();
     renderComposer();
     renderComputer();
@@ -1197,11 +2023,16 @@ function renderAll() {
   renderComposer();
   renderComputer();
   if (!state.currentId) renderFiles({ path: "", entries: [] });
+  renderGitHubGate();
+}
+
+function accountName() {
+  return state.account?.username || (state.account?.email || "").split("@")[0];
 }
 
 function renderAccount() {
   const email = (state.account && state.account.email) || "";
-  const name = email.split("@")[0];
+  const name = accountName();
   for (const id of ["account-email", "account-menu-name", "account-menu-email"]) {
     const node = document.getElementById(id);
     if (!node) continue;
@@ -1253,13 +2084,57 @@ function bindTaskSearch(id) {
 function visibleTasks() {
   const query = state.taskQuery.trim().toLowerCase();
   if (!query) return state.tasks;
-  return state.tasks.filter((task) => (task.title || "").toLowerCase().includes(query));
+  return state.tasks.filter((task) => (task.title || "").toLowerCase().includes(query)
+    || (state.mode === "code" && (task.repository || "").toLowerCase().includes(query)));
+}
+
+function taskGroups(tasks) {
+  if (state.mode !== "code") return [{ tasks }];
+  const projects = new Map();
+  for (const task of tasks) {
+    const repository = (task.repository || "").trim();
+    // GitHub repository names are case-insensitive; keep the saved spelling for display.
+    const key = repository.toLowerCase();
+    if (!projects.has(key)) projects.set(key, { repository, tasks: [] });
+    projects.get(key).tasks.push(task);
+  }
+  const groups = [...projects.values()].filter(group => group.repository);
+  if (projects.has("")) groups.push(projects.get(""));
+  return groups;
+}
+
+function appendTaskGroup(list, group) {
+  if (state.mode !== "code") return list;
+  const section = document.createElement("div");
+  section.className = "task-project-group";
+  section.setAttribute("role", "group");
+  const name = group.repository || "未选择项目";
+  section.setAttribute("aria-label", name);
+  const heading = document.createElement("h3");
+  heading.className = "task-project-heading";
+  const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  icon.setAttribute("viewBox", "0 0 24 24");
+  icon.setAttribute("fill", "none");
+  icon.setAttribute("aria-hidden", "true");
+  icon.innerHTML = '<path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10H3Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>';
+  const label = document.createElement("span");
+  label.className = "task-project-name";
+  label.textContent = name;
+  label.title = name;
+  const count = document.createElement("span");
+  count.className = "task-project-count";
+  count.textContent = group.tasks.length;
+  count.setAttribute("aria-label", group.tasks.length + " 个聊天");
+  heading.append(icon, label, count);
+  section.appendChild(heading);
+  list.appendChild(section);
+  return section;
 }
 
 function renderTaskSearchResults() {
   const results = document.getElementById("task-search-results");
   const tasks = visibleTasks();
-  const signature = JSON.stringify([state.taskQuery, tasks.map((task) => [task.id, task.title])]);
+  const signature = JSON.stringify([state.mode, state.taskQuery, tasks.map((task) => [task.id, task.title, task.repository])]);
   if (signature === taskSearchSig && results.childElementCount) return;
   taskSearchSig = signature;
   document.getElementById("task-search-heading").textContent = state.taskQuery.trim() ? "搜索结果" : "最近聊天";
@@ -1272,80 +2147,102 @@ function renderTaskSearchResults() {
     empty.textContent = state.taskQuery.trim() ? "没有找到相关聊天" : "还没有聊天记录";
     results.appendChild(empty);
   }
-  for (const task of tasks) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "task-search-result";
-    const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    icon.setAttribute("viewBox", "0 0 24 24");
-    icon.setAttribute("fill", "none");
-    icon.setAttribute("aria-hidden", "true");
-    icon.innerHTML = '<path d="M21 11.5a9 9 0 0 1-13.3 7.9L3 21l1.6-4.7A9 9 0 1 1 21 11.5Z" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>';
-    const title = document.createElement("span");
-    title.textContent = task.title || "未命名聊天";
-    button.title = title.textContent;
-    button.append(icon, title);
-    button.addEventListener("click", () => {
-      document.getElementById("task-search-dialog").close();
-      openTask(task.id);
-    });
-    results.appendChild(button);
+  for (const group of taskGroups(tasks)) {
+    const container = appendTaskGroup(results, group);
+    for (const task of group.tasks) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "task-search-result";
+      const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      icon.setAttribute("viewBox", "0 0 24 24");
+      icon.setAttribute("fill", "none");
+      icon.setAttribute("aria-hidden", "true");
+      icon.innerHTML = '<path d="M21 11.5a9 9 0 0 1-13.3 7.9L3 21l1.6-4.7A9 9 0 1 1 21 11.5Z" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>';
+      const title = document.createElement("span");
+      title.textContent = task.title || "未命名聊天";
+      button.title = title.textContent;
+      button.append(icon, title);
+      button.addEventListener("click", () => {
+        document.getElementById("task-search-dialog").close();
+        openTask(task.id);
+      });
+      container.appendChild(button);
+    }
   }
 }
 
 function renderTasks() {
   const list = document.getElementById("task-list");
-  list.replaceChildren();
-  const tasks = state.tasks;
-  if (document.getElementById("task-search-dialog").open) renderTaskSearchResults();
-  for (const task of tasks) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "task";
-    button.title = task.title;
-    const active = task.id === state.currentId && state.busy;
-    button.classList.toggle("is-working", active);
-    if (task.id === (state.loadingTaskId || state.currentId)) button.setAttribute("aria-current", "true");
-    const title = document.createElement("span");
-    title.className = "task-title";
-    title.textContent = task.title || "—";
-    const meta = document.createElement("span");
-    meta.className = "task-meta";
-    const dot = document.createElement("span");
-    dot.className = "dot " + (task.status || "");
-    dot.setAttribute("aria-hidden", "true");
-    const label = document.createElement("span");
-    label.textContent = active ? "执行中" : (statusLabel[task.status] || "—");
-    meta.append(dot, label);
-    const when = formatDayTime(task.updated_at);
-    if (when) {
-      const time = document.createElement("span");
-      time.textContent = when;
-      meta.appendChild(time);
+  list.setAttribute("aria-busy", String(state.tasksLoading));
+  if (state.tasksLoading) {
+    if (!list.querySelector(".task-list-skeleton")) {
+      const skeleton = document.createElement("div");
+      skeleton.className = "task-list-skeleton";
+      skeleton.setAttribute("aria-hidden", "true");
+      for (let index = 0; index < 6; index += 1) {
+        const row = document.createElement("div");
+        row.className = "task-skeleton-row";
+        const bar = document.createElement("span");
+        bar.className = "skeleton-bar";
+        row.appendChild(bar);
+        skeleton.appendChild(row);
+      }
+      list.replaceChildren(skeleton);
     }
-    if (isTaskUnread(task)) {
-      const badge = document.createElement("span");
-      badge.className = "task-new";
-      badge.setAttribute("aria-label", "有新回复");
-      const badgeDot = document.createElement("span");
-      badgeDot.className = "task-new-dot";
-      badgeDot.setAttribute("aria-hidden", "true");
-      badge.append(badgeDot, document.createTextNode("新回复"));
-      meta.appendChild(badge);
-    }
-    button.append(title, meta);
-    if (active) {
-      const spinner = document.createElement("span");
-      spinner.className = "activity-spinner";
-      spinner.setAttribute("aria-hidden", "true");
-      button.appendChild(spinner);
-    }
-    button.addEventListener("click", () => openTask(task.id));
-    list.appendChild(button);
-
+  } else {
+    list.replaceChildren();
   }
-  document.getElementById("new-task").disabled = state.creating;
-  document.getElementById("new-task-mobile").disabled = state.creating;
+  const tasks = state.tasksLoading ? [] : state.tasks;
+  if (document.getElementById("task-search-dialog").open) renderTaskSearchResults();
+  for (const group of taskGroups(tasks)) {
+    const container = appendTaskGroup(list, group);
+    for (const task of group.tasks) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "task";
+      button.title = task.title;
+      const active = task.id === state.currentId && state.busy;
+      button.classList.toggle("is-working", active);
+      if (task.id === (state.loadingTaskId || state.currentId)) button.setAttribute("aria-current", "true");
+      const title = document.createElement("span");
+      title.className = "task-title";
+      title.textContent = task.title || "—";
+      const meta = document.createElement("span");
+      meta.className = "task-meta";
+      const dot = document.createElement("span");
+      dot.className = "dot " + (task.status || "");
+      dot.setAttribute("aria-hidden", "true");
+      const label = document.createElement("span");
+      label.textContent = active ? "执行中" : (statusLabel[task.status] || "—");
+      meta.append(dot, label);
+      const when = formatDayTime(task.updated_at);
+      if (when) {
+        const time = document.createElement("span");
+        time.textContent = when;
+        meta.appendChild(time);
+      }
+      if (isTaskUnread(task)) {
+        const badge = document.createElement("span");
+        badge.className = "task-new";
+        badge.setAttribute("aria-label", "有新回复");
+        const badgeDot = document.createElement("span");
+        badgeDot.className = "task-new-dot";
+        badgeDot.setAttribute("aria-hidden", "true");
+        badge.append(badgeDot, document.createTextNode("新回复"));
+        meta.appendChild(badge);
+      }
+      button.append(title, meta);
+      if (active) {
+        const spinner = document.createElement("span");
+        spinner.className = "activity-spinner";
+        spinner.setAttribute("aria-hidden", "true");
+        button.appendChild(spinner);
+      }
+      button.addEventListener("click", () => openTask(task.id));
+      container.appendChild(button);
+    }
+  }
+  renderQuotaNotice();
   updateDocumentTitle();
 }
 
@@ -1455,6 +2352,7 @@ function renderHeader() {
 
 function conversationItems() {
   const items = [];
+  if (state.historyBefore) items.push({ kind: "history", seq: state.historyBefore + ":" + Boolean(state.historyRequest) + ":" + state.historyError });
   let reasoningItem = null;
   let contentItem = null;
   let inTools = false;
@@ -1474,6 +2372,18 @@ function conversationItems() {
   };
   for (const event of state.events) {
     if (event.type === "tool_result") continue;
+    if (event.type === "retry") {
+      // A failed request may have streamed text before it was retried.
+      // Remove only its unfinished output, preserving completed steps.
+      for (const item of [reasoningItem, contentItem]) {
+        if (item && !item.sealed) {
+          const index = items.indexOf(item);
+          if (index >= 0) items.splice(index, 1);
+        }
+      }
+      breakTurn();
+      continue;
+    }
     if (event.type === "context" || event.type === "mcp") {
       breakTurn();
       continue;
@@ -1570,6 +2480,7 @@ function conversationItems() {
 }
 
 function coarseAction(name) {
+  if (name === "create_archive") return name;
   if (name === "web_search") return "web_search";
   if (typeof name === "string" && name.startsWith("mcp__")) return "mcp";
   if (name === "read_tool_result") return "read_file";
@@ -1578,6 +2489,7 @@ function coarseAction(name) {
 }
 
 function coarseTitle(name) {
+  if (name === "create_archive") return "打包交付文件";
   if (name === "web_search") return "搜索网页";
   if (name === "mcp") return "调用 MCP 工具";
   if (typeof name === "string" && name.startsWith("mcp__")) return "MCP · " + name.slice(5).replace(/_[a-f0-9]{12}$/, "").replace("__", " / ");
@@ -1591,7 +2503,7 @@ function coarseTitle(name) {
 }
 
 function fileTouched(call) {
-  if (!call || (call.name !== "write_file" && call.name !== "read_file" && call.name !== "edit_file")) return "";
+  if (!call || !["write_file", "read_file", "edit_file", "create_archive"].includes(call.name)) return "";
   let parsed = null;
   try { parsed = JSON.parse(call.input || ""); } catch (error) { parsed = null; }
   const path = parsed && typeof parsed.path === "string" ? parsed.path : "";
@@ -1682,8 +2594,10 @@ function renderConversationNow() {
   }
 
   if (!state.currentId) {
+    const homeTitle = state.mode === "code" ? "我们要构建什么？" : "想要我做什么？";
     // Keep the SVG mounted so routine renders do not restart its expression cycle.
     if (transcriptSig === "home" && transcript.querySelector(".hero")) {
+      transcript.querySelector(".hero-title").lastChild.nodeValue = homeTitle;
       renderJump();
       return;
     }
@@ -1695,7 +2609,7 @@ function renderConversationNow() {
     const heading = document.createElement("h1");
     heading.className = "hero-title";
     const mark = createHeroMark();
-    heading.append(mark, document.createTextNode("想要我做什么？"));
+    heading.append(mark, document.createTextNode(homeTitle));
     const examples = document.getElementById("home-examples");
     examples.replaceChildren();
     for (const [index, example] of pickHeroExamples().entries()) {
@@ -1721,7 +2635,7 @@ function renderConversationNow() {
   const items = conversationItems();
   const waitRow = transcript.querySelector(".wait:not(.is-leaving)");
   if (needsWait() && waitRow) updateWaitCarousel(waitRow);
-  renderTerminal(toolSteps(), terminal, terminalNear);
+  if (state.computerOpen && state.computerTab !== "files") renderTerminal(toolSteps(), terminal, terminalNear);
   const sig = items.map(itemSig).join("|");
   const activeNodes = [...transcript.children].filter(node => !node.classList.contains("is-leaving"));
   if (!state.pinStep && sig === transcriptSig && activeNodes.length === items.length) {
@@ -1831,6 +2745,15 @@ function renderJump() {
 }
 
 function renderItem(item, isNew) {
+  if (item.kind === "history") {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "history-load";
+    button.disabled = Boolean(state.historyRequest);
+    button.textContent = state.historyRequest ? "正在加载更早的对话…" : state.historyError ? "加载失败，点击重试" : "加载更早的对话";
+    button.addEventListener("click", () => loadOlderHistory());
+    return button;
+  }
   if (item.kind === "files") return renderFileChips(item);
   if (item.kind === "wait") return renderWait(isNew);
   if (item.kind === "live") {
@@ -1997,18 +2920,38 @@ function parseInline(text) {
   return nodes;
 }
 
+function workspaceDownload(raw) {
+  if (!state.currentId || !raw.startsWith("/workspace/")) return null;
+  let path;
+  try { path = decodeURIComponent(raw.slice("/workspace/".length)); } catch { return null; }
+  if (!path || /[\\\u0000-\u001f\u007f]/.test(path) || !/\.zip$/i.test(path)) return null;
+  const parts = path.split("/");
+  if (parts.some(part => !part || [".", "..", ".mika", ".git"].includes(part))) return null;
+  return {
+    href: "/api/tasks/" + encodeURIComponent(state.currentId) + "/file?path=" + encodeURIComponent(path) + "&download=1",
+    name: parts[parts.length - 1],
+  };
+}
+
 function readLink(text, start) {
   const close = text.indexOf("]", start + 1);
   if (close < 0 || text[close + 1] !== "(") return null;
   const end = text.indexOf(")", close + 2);
   if (end < 0) return null;
-  const href = safeHttpUrl(text.slice(close + 2, end).trim().replace(/^<|>$/g, ""));
+  const raw = text.slice(close + 2, end).trim().replace(/^<|>$/g, "");
+  const download = workspaceDownload(raw);
+  const href = download ? download.href : safeHttpUrl(raw);
   if (!href) return null;
   const link = document.createElement("a");
   link.href = href;
+  link.textContent = text.slice(start + 1, close);
+  if (download) {
+    link.download = download.name;
+    link.title = "下载 " + download.name;
+    return { node: link, next: end + 1 };
+  }
   link.target = "_blank";
   link.rel = "noopener noreferrer";
-  link.textContent = text.slice(start + 1, close);
   const url = new URL(href);
   link.prepend(siteIcon({
     host: url.hostname.replace(/^www\./, ""),
@@ -2398,6 +3341,7 @@ function agentWorkingStatus() {
   for (let index = state.events.length - 1; index >= 0; index -= 1) {
     const event = state.events[index];
     if (event.type === "user" || event.type === "done" || event.type === "error") break;
+    if (event.type === "retry") return { key: "retry:" + event.name, label: event.text || "正在自动重试…" };
     if (event.type === "delta") {
       return event.name === "reasoning"
         ? { key: "thinking", label: "思考中…" }
@@ -2406,6 +3350,7 @@ function agentWorkingStatus() {
     if (event.type === "tool_call") {
       const action = coarseAction(event.name);
       let label = {
+        create_archive: "打包交付文件…",
         bash: "运行命令…",
         read_file: "读取文件…",
         write_file: "写入文件…",
@@ -2842,6 +3787,11 @@ function renderFiles(data) {
     box.appendChild(fileEmpty("还没有工作区", "开始一个任务后，文件会显示在这里。"));
     return;
   }
+  if (data.loading) {
+    box.appendChild(fileEmpty("正在加载文件…", ""));
+    summary.textContent = "正在加载…";
+    return;
+  }
   if (data.error) {
     box.appendChild(fileEmpty("无法读取文件", data.error, "file-document"));
     summary.textContent = "读取失败 · 可点击刷新重试";
@@ -2997,6 +3947,8 @@ function renderPreview() {
 }
 
 function renderComposer() {
+  syncModeSelection();
+  renderCodeTools();
   const send = document.getElementById("send");
   const label = send.querySelector(".btn-label");
   const blocked = state.loadingTaskId || state.creating || state.uploading || (state.task && state.task.status !== "running");
@@ -3013,7 +3965,7 @@ function renderComposer() {
     send.title = state.stopping ? "正在停止" : "停止生成";
     ensureIcon(send, state.stopping ? "loading-loop" : "stop");
   } else {
-    send.disabled = Boolean(blocked || empty || state.sending);
+    send.disabled = Boolean(blocked || empty || state.sending || state.repositorySaving || blockedQuotaWindow());
     const action = state.busy ? "加入队列" : "发送";
     label.textContent = action;
     send.setAttribute("aria-label", action);
@@ -3023,11 +3975,12 @@ function renderComposer() {
   document.getElementById("import-file").disabled = Boolean(state.loadingTaskId) || state.creating || state.uploading;
   const importDir = document.getElementById("import-dir");
   importDir.disabled = Boolean(state.loadingTaskId) || !state.currentId || state.uploading;
-  prompt.placeholder = "畅所欲言...";
+  prompt.placeholder = state.mode === "code" ? "描述你想修改的内容…" : "畅所欲言...";
   prompt.rows = 1;
   fitPrompt();
   renderMessageQueue();
   renderHeader();
+  renderQuotaNotice();
 }
 
 function renderMessageQueue() {
@@ -3140,6 +4093,12 @@ function renderComputer() {
   document.getElementById("tab-files").setAttribute("aria-selected", showTerminal ? "false" : "true");
   document.getElementById("terminal").hidden = !showTerminal;
   document.getElementById("file-pane").hidden = showTerminal;
+  if (open) {
+    if (showTerminal) {
+      const terminal = document.getElementById("terminal-output");
+      renderTerminal(toolSteps(), terminal, nearBottom(terminal));
+    } else if (state.filesDirty && !state.fileRequest) void loadFiles(state.filePath);
+  }
   renderPlayback();
 }
 
@@ -3264,6 +4223,7 @@ function renderBanner() {
 }
 
 function composerDisabled() {
+  if (codeNeedsGitHub()) return true;
   if (state.loadingTaskId || state.creating) return true;
   if (!state.task) return false;
   return state.task.status !== "running";
@@ -3348,8 +4308,23 @@ function nearBottom(element) {
 }
 
 function fitPrompt() {
+  const signature = JSON.stringify([prompt.value, prompt.clientWidth, state.mode, Boolean(state.currentId), getComputedStyle(prompt).fontSize]);
+  if (promptSize?.signature === signature) return;
+  const previous = promptSize;
+  const from = previous?.animation?.playState === "running" ? prompt.getBoundingClientRect().height : previous?.height;
+  previous?.animation?.cancel();
   prompt.style.height = "auto";
   prompt.style.height = Math.min(prompt.scrollHeight, 160) + "px";
+  const height = prompt.getBoundingClientRect().height;
+  promptSize = { signature, height, animation: null };
+  if (!from || !height || Math.abs(from - height) < 1 || document.hidden || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  // Keep an explicit final height; animation only bridges the old size to it.
+  // Repeated renders leave the active animation alone, while further typing
+  // starts from its current visible height instead of snapping to an endpoint.
+  promptSize.animation = prompt.animate([
+    { height: from + "px", minHeight: "0px" },
+    { height: height + "px", minHeight: "0px" },
+  ], { duration: 240, easing: "cubic-bezier(.22, 1, .36, 1)" });
 }
 
 const iconNames = ["plus", "file-import", "folder", "file-document", "document-code", "trash", "play", "computer", "close", "stop", "arrow-up", "loading-loop", "download", "bell"];
@@ -3472,11 +4447,7 @@ function receiveFiles(files, where) {
     uploadFiles(accepted, state.filePath).catch((error) => showBanner(error.message));
     return;
   }
-  if (!state.currentId) {
-    addPending(accepted);
-    return;
-  }
-  uploadFiles(accepted, "").catch((error) => showBanner(error.message));
+  addPending(accepted);
 }
 
 function addPending(files) {
@@ -3496,8 +4467,8 @@ function addPending(files) {
 function isImageFile(file) {
   if (!file) return false;
   const type = String(file.type || "");
-  if (/^image\/(png|jpe?g|gif|webp|bmp)$/i.test(type)) return true;
-  return /\.(png|jpe?g|gif|webp|bmp)$/i.test(String(file.name || ""));
+  if (/^image\/(png|jpe?g|gif|webp|bmp|avif|svg\+xml|x-icon|vnd.microsoft.icon)$/i.test(type)) return true;
+  return /\.(png|jpe?g|gif|webp|bmp|avif|svg|ico)$/i.test(String(file.name || ""));
 }
 
 function imageExtension(type) {
@@ -3579,6 +4550,7 @@ function thumbURLFor(file) {
 
 function releasePendingThumbs() {
   const live = new Set(state.pending);
+  if (lightboxFile && !live.has(lightboxFile)) attachmentLightbox.close();
   for (const [file, url] of pendingThumbs) {
     if (live.has(file)) continue;
     try { URL.revokeObjectURL(url); } catch { /* ignore */ }
@@ -3587,6 +4559,7 @@ function releasePendingThumbs() {
 }
 
 function releaseAllPendingThumbs() {
+  if (attachmentLightbox.open) attachmentLightbox.close();
   for (const url of pendingThumbs.values()) {
     try { URL.revokeObjectURL(url); } catch { /* ignore */ }
   }
@@ -3598,25 +4571,65 @@ window.addEventListener("pageshow", () => {
   if (state.pending.length) renderPending();
 });
 
+const attachmentLightbox = document.getElementById("attachment-lightbox");
+let lightboxFile = null;
+document.getElementById("attachment-lightbox-close").addEventListener("click", () => attachmentLightbox.close());
+attachmentLightbox.addEventListener("click", (event) => {
+  if (event.target === attachmentLightbox) attachmentLightbox.close();
+});
+attachmentLightbox.addEventListener("close", async () => {
+  if (attachmentLightbox.open) return;
+  lightboxFile = null;
+  // Keep the image visible while the dialog and backdrop fade out.
+  await Promise.allSettled(attachmentLightbox.getAnimations({ subtree: true }).map(animation => animation.finished));
+  if (!attachmentLightbox.open) document.getElementById("attachment-lightbox-image").removeAttribute("src");
+});
+
+function openAttachmentLightbox(file) {
+  const url = thumbURLFor(file);
+  if (!url) return;
+  lightboxFile = file;
+  const image = document.getElementById("attachment-lightbox-image");
+  image.src = url;
+  image.alt = file.name;
+  document.getElementById("attachment-lightbox-name").textContent = file.name;
+  if (!attachmentLightbox.open) attachmentLightbox.showModal();
+}
+
+function attachmentType(file) {
+  const ext = extensionOf(file.name);
+  const mime = String(file.type || "");
+  if (mime.startsWith("audio/") || /^(wav|mp3|m4a|aac|ogg|flac|opus)$/.test(ext)) return "audio";
+  if (mime.startsWith("video/") || /^(mp4|mov|webm|mkv|avi)$/.test(ext)) return "video";
+  return filePresentation(file.name).kind;
+}
+
 function renderPending() {
   const box = document.getElementById("pending");
   box.replaceChildren();
   for (const file of state.pending) {
-    const chip = document.createElement("span");
+    const chip = document.createElement("div");
     const thumb = isImageFile(file) ? thumbURLFor(file) : "";
     chip.className = "chip" + (thumb ? " is-image" : "");
+    chip.setAttribute("role", "listitem");
+    chip.title = file.name;
     if (thumb) {
+      const preview = document.createElement("button");
+      preview.type = "button";
+      preview.className = "chip-preview";
+      preview.setAttribute("aria-label", "预览图片 " + file.name);
+      preview.setAttribute("aria-haspopup", "dialog");
+      preview.addEventListener("click", () => openAttachmentLightbox(file));
       const image = document.createElement("img");
       image.className = "chip-thumb";
       image.src = thumb;
-      image.alt = "";
-      image.width = 40;
-      image.height = 40;
-      image.setAttribute("aria-hidden", "true");
-      chip.appendChild(image);
+      image.alt = file.name;
+      image.draggable = false;
+      preview.appendChild(image);
+      chip.appendChild(preview);
     } else {
       const slot = document.createElement("span");
-      slot.className = "icon-slot";
+      slot.className = "chip-file-icon";
       const glyph = iconElement("file-document");
       if (glyph) {
         slot.appendChild(glyph);
@@ -3626,19 +4639,35 @@ function renderPending() {
     }
     const name = document.createElement("span");
     name.className = "chip-name";
-    name.textContent = file.name;
+    if (!thumb) {
+      const type = document.createElement("span");
+      const kind = attachmentType(file);
+      type.className = "chip-type is-" + kind;
+      type.setAttribute("aria-hidden", "true");
+      if (kind !== "audio") {
+        const glyph = iconElement(filePresentation(file.name).icon);
+        if (glyph) { type.appendChild(glyph); finishIcon(glyph); }
+      }
+      name.appendChild(type);
+    }
+    const label = document.createElement("span");
+    label.className = "chip-filename";
+    label.textContent = file.name;
+    name.appendChild(label);
     name.title = file.name;
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "chip-remove";
     remove.setAttribute("aria-label", "移除 " + file.name);
-    remove.setAttribute("data-icon-play", "");
-    const close = iconElement("close");
-    if (close) remove.appendChild(close);
+    remove.title = "移除附件";
+    remove.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
     remove.addEventListener("click", () => {
+      const index = state.pending.indexOf(file);
       state.pending = state.pending.filter((item) => item !== file);
       renderPending();
       renderComposer();
+      const next = box.children[Math.min(index, box.children.length - 1)];
+      (next?.querySelector(".chip-remove") || prompt).focus({ preventScroll: true });
     });
     chip.append(name, remove);
     box.appendChild(chip);
@@ -3668,6 +4697,9 @@ async function uploadFiles(files, path) {
     state.uploading = false;
     renderComposer();
     if (state.currentId) {
+      invalidateFiles();
+    }
+    if (state.currentId && state.computerOpen && state.computerTab === "files") {
       await loadFiles(path || "");
     }
   }
@@ -3699,17 +4731,78 @@ function flashBanner(text, timeout) {
 
 function seenSeq(id) {
   const raw = storageGet(seenKey(id));
-  if (raw === null || raw === "") return 0;
   const value = Number(raw);
-  return Number.isFinite(value) && value > 0 ? value : 0;
+  return Math.max(seenSeqs.get(id) || 0, Number.isSafeInteger(value) && value > 0 ? value : 0);
+}
+
+function reconcileTaskSeen(task) {
+  // Older servers may not expose read markers during a rolling update.
+  if (!task || !Object.hasOwn(task, "seen_seq")) return;
+  let sync = seenSync.get(task.id);
+  if (!sync) {
+    sync = { confirmed: -1, timer: 0, request: null };
+    seenSync.set(task.id, sync);
+    // Legacy tasks have no account marker. Import this browser's progress when
+    // available; otherwise start at current history to avoid a wall of blue dots.
+    // Do this once, so new events remain unread while the first save is pending.
+    if (task.seen_seq === null && storageGet(seenKey(task.id)) === null) {
+      markSeen(task.id, Number(task.last_seq) || 0);
+    }
+  }
+  if (Number.isSafeInteger(task.seen_seq) && task.seen_seq >= 0) {
+    sync.confirmed = Math.max(sync.confirmed, task.seen_seq);
+    markSeen(task.id, task.seen_seq);
+  }
+  scheduleSeenSync(task.id);
 }
 
 function markSeen(id, seq) {
   if (!id) return;
   const value = Number(seq);
-  if (!Number.isFinite(value) || value <= 0) return;
-  if (value <= seenSeq(id)) return;
-  storageSet(seenKey(id), String(value));
+  if (!Number.isSafeInteger(value) || value < 0) return;
+  const next = Math.max(value, seenSeq(id));
+  seenSeqs.set(id, next);
+  if (storageGet(seenKey(id)) !== String(next)) storageSet(seenKey(id), String(next));
+  scheduleSeenSync(id);
+}
+
+function scheduleSeenSync(id) {
+  const sync = seenSync.get(id);
+  if (!sync || sync.timer || sync.request || seenSeq(id) <= sync.confirmed) return;
+  // Coalesce streaming deltas instead of writing the database for every token.
+  sync.timer = window.setTimeout(() => flushSeenSync(id), 300);
+}
+
+function flushSeenSync(id) {
+  const sync = seenSync.get(id);
+  if (!sync) return Promise.resolve();
+  if (sync.timer) window.clearTimeout(sync.timer);
+  sync.timer = 0;
+  if (sync.request) return sync.request;
+  const seq = seenSeq(id);
+  if (seq <= sync.confirmed) return Promise.resolve();
+  sync.request = (async () => {
+    let saved = false;
+    try {
+      const data = await api("/api/tasks/" + encodeURIComponent(id) + "/seen", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ seen_seq: seq }),
+        keepalive: true,
+      });
+      if (seenSync.get(id) !== sync) return;
+      if (!Number.isSafeInteger(data?.seen_seq) || data.seen_seq < 0) return;
+      sync.confirmed = Math.max(sync.confirmed, data.seen_seq);
+      markSeen(id, data.seen_seq);
+      saved = true;
+    } catch {
+      // Keep local progress and retry on the next sidebar refresh or new event.
+    } finally {
+      sync.request = null;
+      if (saved && seenSync.get(id) === sync && seenSeq(id) > seq) scheduleSeenSync(id);
+    }
+  })();
+  return sync.request;
 }
 
 function isTaskUnread(task) {
@@ -3795,6 +4888,14 @@ function updateNotifyToggle() {
   const label = "完成通知：" + (state.notifyOn ? "已开启" : "已关闭");
   button.setAttribute("aria-label", label);
   button.title = label;
+  renderSettings();
+}
+
+function notifyFeedback(message, error = false) {
+  if (document.getElementById("settings-dialog")?.open) {
+    document.getElementById("settings-status").textContent = message;
+  } else if (error) showBanner(message);
+  else flashBanner(message);
 }
 
 function bindNotifyToggle() {
@@ -3814,14 +4915,14 @@ function bindNotifyToggle() {
 
 async function toggleNotify() {
   if (!notificationsSupported()) {
-    showBanner("当前浏览器不支持完成通知。");
+    notifyFeedback("当前浏览器不支持完成通知。", true);
     return;
   }
   if (state.notifyOn) {
     state.notifyOn = false;
     storageSet(notifyStorageKey, "0");
     updateNotifyToggle();
-    flashBanner("已关闭完成通知。");
+    notifyFeedback("已关闭完成通知。");
     return;
   }
   let permission = window.Notification.permission;
@@ -3836,17 +4937,21 @@ async function toggleNotify() {
     state.notifyOn = true;
     storageSet(notifyStorageKey, "1");
     updateNotifyToggle();
-    flashBanner("完成通知已开启。");
+    notifyFeedback("完成通知已开启。");
   } else {
     state.notifyOn = false;
     updateNotifyToggle();
-    showBanner("浏览器拒绝了通知权限，可以在地址栏的网站设置里重新允许。");
+    notifyFeedback("浏览器拒绝了通知权限，可以在地址栏的网站设置里重新允许。", true);
   }
 }
 
 function bindPageActivity() {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") onPageActive();
+    else for (const id of seenSync.keys()) void flushSeenSync(id);
+  });
+  window.addEventListener("pagehide", () => {
+    for (const id of seenSync.keys()) void flushSeenSync(id);
   });
   window.addEventListener("focus", onPageActive);
 }
@@ -3897,7 +5002,7 @@ function bindChatSearch() {
   if (note) note.hidden = highlightSupported;
 }
 
-function openChatSearch() {
+async function openChatSearch() {
   const bar = document.getElementById("chat-search");
   if (!bar || !state.currentId) return;
   bar.hidden = false;
@@ -3908,6 +5013,7 @@ function openChatSearch() {
     else input.focus();
   }
   refreshChatSearch(true);
+  if (await ensureFullHistory() && state.searchOpen) refreshChatSearch(true);
 }
 
 function closeChatSearch(focusPrompt) {
@@ -4106,8 +5212,9 @@ function bindConversationExport() {
   button.addEventListener("click", exportConversation);
 }
 
-function exportConversation() {
+async function exportConversation() {
   if (!state.task) return;
+  if (!await ensureFullHistory()) return;
   const markdown = buildConversationMarkdown();
   const fileName = exportFileName(state.task.title) + "-" + formatStamp(new Date(), false) + ".md";
   const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
@@ -4187,7 +5294,7 @@ function buildConversationMarkdown() {
       index += 1;
       continue;
     }
-    if (event.type === "context" || event.type === "mcp") {
+    if (event.type === "context" || event.type === "mcp" || event.type === "retry") {
       const text = String(event.text || "").trim();
       if (text) lines.push(quoteBlock(text, ""), "");
       index += 1;
@@ -4229,14 +5336,7 @@ function shortcutsDialog() {
 }
 
 function openShortcuts() {
-  const dialog = shortcutsDialog();
-  if (!dialog) return;
-  closeAccountMenu(true);
-  try {
-    if (!dialog.open) dialog.showModal();
-  } catch {
-    dialog.setAttribute("open", "");
-  }
+  return openLazyPanel("shortcuts");
 }
 
 function closeShortcuts() {
@@ -4253,14 +5353,6 @@ function bindShortcutHelp() {
   for (const id of ["shortcut-help-btn"]) {
     const button = document.getElementById(id);
     if (button) button.addEventListener("click", openShortcuts);
-  }
-  const close = document.getElementById("shortcut-help-close");
-  if (close) close.addEventListener("click", closeShortcuts);
-  const dialog = shortcutsDialog();
-  if (dialog) {
-    dialog.addEventListener("click", (event) => {
-      if (event.target === dialog) closeShortcuts();
-    });
   }
 }
 
@@ -4332,6 +5424,10 @@ function closeTopLayer() {
 
 function handleGlobalKeydown(event) {
   if (event.defaultPrevented || event.isComposing) return;
+  if (attachmentLightbox.open) return;
+  if (document.getElementById("panel-loading-dialog").open) return;
+  if (document.getElementById("password-security-dialog").open) return;
+  if (document.getElementById("settings-dialog")?.open) return;
   if (document.getElementById("logout-dialog").open) return;
   if (document.getElementById("message-captcha-dialog").open) return;
   const modifier = event.ctrlKey || event.metaKey;
@@ -4369,6 +5465,7 @@ function handleGlobalKeydown(event) {
 
 async function sendRetry() {
   if (!state.currentId || state.busy || state.creating || state.uploading) return;
+  if (blockedQuotaWindow()) { renderQuotaNotice(); return; }
   if (composerDisabled()) {
     showBanner("容器不在运行，消息没有发送。");
     return;
@@ -4390,7 +5487,7 @@ async function sendRetry() {
   } catch (error) {
     state.pendingUser = "";
     state.busy = error.status === 409;
-    showBanner(error.message);
+    handleRequestError(error);
     renderConversation();
     renderComposer();
   }
@@ -4406,5 +5503,6 @@ boot().catch((error) => {
     const app = document.getElementById("app");
     app.inert = false;
     app.setAttribute("aria-busy", "false");
+    showPasswordSecurityReminder();
   });
 });

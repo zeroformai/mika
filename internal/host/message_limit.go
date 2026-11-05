@@ -1,82 +1,61 @@
 package host
 
 import (
+	"context"
+	"hash/fnv"
 	"net/http"
 	"sync"
 	"time"
 )
 
-const (
-	messageBurstWindow = 10 * time.Second
-	messageBurstLimit  = 5
-	messageWindow      = time.Minute
-	messageLimit       = 20
-	messageLimitIdle   = 30 * time.Minute
-	messageLimitUsers  = 4096
-)
+const messageConcurrentLimit = 3
 
-type messageWindowState struct {
-	sent      []time.Time
-	last      time.Time
-	challenge bool
-}
-
-// One quota per account across tasks, sessions, and browser tabs.
+// Serialize admission through forwarding so simultaneous requests cannot all
+// observe the same free slot. Fixed lock stripes keep memory bounded.
 type messageLimiter struct {
-	mu      sync.Mutex
-	windows map[string]messageWindowState
+	locks [64]sync.Mutex
 }
 
-func (l *messageLimiter) allow(userID string, now time.Time, verified bool) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.windows == nil {
-		l.windows = make(map[string]messageWindowState)
-	}
-	entry, exists := l.windows[userID]
-	if !exists && len(l.windows) >= messageLimitUsers {
-		for key, window := range l.windows {
-			if now.Sub(window.last) >= messageLimitIdle {
-				delete(l.windows, key)
-			}
-		}
-		// At capacity, require a proof for each new account without growing memory.
-		if len(l.windows) >= messageLimitUsers {
-			return verified
-		}
-	}
-	if verified || now.Sub(entry.last) >= messageLimitIdle {
-		entry = messageWindowState{}
-	}
-	entry.last = now
-	first := 0
-	for first < len(entry.sent) && now.Sub(entry.sent[first]) >= messageWindow {
-		first++
-	}
-	entry.sent = entry.sent[first:]
-	burst := 0
-	for _, sent := range entry.sent {
-		if now.Sub(sent) < messageBurstWindow {
-			burst++
-		}
-	}
-	entry.challenge = entry.challenge || burst >= messageBurstLimit || len(entry.sent) >= messageLimit
-	if !entry.challenge {
-		entry.sent = append(entry.sent, now)
-	}
-	l.windows[userID] = entry
-	return !entry.challenge
+func (l *messageLimiter) lock(userID string) func() {
+	hash := fnv.New32a()
+	_, _ = hash.Write([]byte(userID))
+	lock := &l.locks[hash.Sum32()%uint32(len(l.locks))]
+	lock.Lock()
+	return lock.Unlock
 }
 
-func (s *Server) allowMessage(w http.ResponseWriter, r *http.Request, userID string) bool {
-	if !s.cfg.CaptchaEnabled || s.messageLimits.allow(userID, time.Now(), false) {
+func (s *Server) allowMessage(w http.ResponseWriter, r *http.Request, target Task) bool {
+	if !s.cfg.CaptchaEnabled {
+		return true
+	}
+	tasks, err := s.store.ListByUser(target.UserID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "无法读取任务状态，请稍后重试"})
+		return false
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	concurrent := 0
+	for _, task := range tasks {
+		if task.ID == target.ID || task.Status != "running" || task.HostPort == 0 {
+			continue
+		}
+		busy, err := s.agentBusy(ctx, task)
+		// An unresponsive running task must not create a free concurrency slot.
+		if busy || err != nil {
+			concurrent++
+		}
+		if concurrent >= messageConcurrentLimit {
+			break
+		}
+	}
+	if concurrent < messageConcurrentLimit {
 		return true
 	}
 	tokens := r.Header.Values("X-Captcha-Token")
 	if len(tokens) == 1 {
 		code, message := s.consumeCaptcha(r, tokens[0], "message")
 		if code == http.StatusOK {
-			s.messageLimits.allow(userID, time.Now(), true)
 			return true
 		}
 		if code == http.StatusServiceUnavailable {
@@ -85,7 +64,7 @@ func (s *Server) allowMessage(w http.ResponseWriter, r *http.Request, userID str
 		}
 	}
 	writeJSON(w, http.StatusTooManyRequests, map[string]string{
-		"code": "captcha_required", "error": "消息发送过于频繁，请完成安全验证后继续", "action": "message",
+		"code": "captcha_required", "error": "同时执行的任务将超过 3 个，请完成安全验证后继续", "action": "message",
 	})
 	return false
 }

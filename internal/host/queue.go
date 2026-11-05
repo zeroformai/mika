@@ -13,6 +13,9 @@ func (s *Server) queuedMessage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if r.Method == http.MethodPost && !s.allowCodeMode(w, task.UserID, task.Mode) {
+		return
+	}
 	if task.Status != "running" || task.HostPort == 0 {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "容器没有在运行"})
 		return

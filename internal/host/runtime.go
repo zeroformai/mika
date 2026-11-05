@@ -37,6 +37,7 @@ type Runtime struct {
 // StartSpec is the per-task container configuration.
 type StartSpec struct {
 	TaskID               string
+	Mode                 string
 	Workspace            string
 	Token                string
 	Model                string
@@ -47,6 +48,7 @@ type StartSpec struct {
 	BashTimeoutSec       int
 	TurnTimeoutSec       int
 	MCPConfigJSON        string
+	GitHubEnabled        bool
 }
 
 // StartResult identifies a running agent container.
@@ -113,6 +115,10 @@ func (r *Runtime) Start(ctx context.Context, spec StartSpec) (StartResult, error
 	if err != nil {
 		return StartResult{}, err
 	}
+	mcpJSON, err = taskMCPConfig(mcpJSON, spec)
+	if err != nil {
+		return StartResult{}, err
+	}
 	spec.MCPConfigJSON = mcpJSON
 	if err := r.ready(); err != nil {
 		return StartResult{}, err
@@ -133,7 +139,7 @@ func (r *Runtime) Start(ctx context.Context, spec StartSpec) (StartResult, error
 	}
 	pids := int64(256)
 	memory := int64(512 << 20)
-	created, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+	options := client.ContainerCreateOptions{
 		Name: name,
 		Config: &container.Config{
 			Image:        imageRef,
@@ -163,7 +169,9 @@ func (r *Runtime) Start(ctx context.Context, spec StartSpec) (StartResult, error
 				PidsLimit:  &pids,
 			},
 		},
-	})
+	}
+	applyTaskPermissions(&options, spec.Mode)
+	created, err := r.cli.ContainerCreate(ctx, options)
 	if err != nil {
 		return StartResult{}, err
 	}
@@ -276,8 +284,20 @@ func (r *Runtime) stateText(ctx context.Context, id string) string {
 
 func containerName(id string) string { return "mika-task-" + id }
 
+// Coding tasks can install build dependencies inside their own container.
+// Keep the task-only bind mount, resource limits and privilege escalation guard.
+func applyTaskPermissions(options *client.ContainerCreateOptions, mode string) {
+	if mode != taskModeCode {
+		return
+	}
+	options.Config.User = "0:0"
+	options.HostConfig.ReadonlyRootfs = false
+	options.HostConfig.CapAdd = []string{"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"}
+}
+
 func containerEnv(spec StartSpec) []string {
 	return []string{
+		"MIKA_TASK_MODE=" + spec.Mode,
 		"MIKA_MCP_SERVERS=" + spec.MCPConfigJSON,
 		"MIKA_LLM_BASE=" + spec.LLMBase,
 		"MIKA_LLM_TOKEN=" + spec.Token,

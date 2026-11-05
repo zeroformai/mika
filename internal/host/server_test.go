@@ -147,6 +147,9 @@ func activityUser(t *testing.T, s *Server) (User, *http.Cookie) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := s.store.db.Exec(`UPDATE users SET email_verified_at = ? WHERE id = ?`, now(), user.ID); err != nil {
+		t.Fatal(err)
+	}
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8765/login", nil)
 	if err := s.startSession(rec, req, user.ID); err != nil {

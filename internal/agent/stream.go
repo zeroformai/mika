@@ -69,13 +69,13 @@ func parseCompletion(raw []byte) (oaiMessage, error) {
 		} `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return oaiMessage{}, err
+		return oaiMessage{}, &responseError{err}
 	}
 	if parsed.Error != nil && parsed.Error.Message != "" {
-		return oaiMessage{}, fmt.Errorf("%s", parsed.Error.Message)
+		return oaiMessage{}, &responseError{fmt.Errorf("%s", parsed.Error.Message)}
 	}
 	if len(parsed.Choices) == 0 {
-		return oaiMessage{}, fmt.Errorf("model returned no choices")
+		return oaiMessage{}, &responseError{fmt.Errorf("model returned no choices")}
 	}
 	return normalizeMessage(parsed.Choices[0].Message), nil
 }
@@ -83,8 +83,8 @@ func parseCompletion(raw []byte) (oaiMessage, error) {
 type callAcc struct {
 	id   string
 	typ  string
-	name string
-	args string
+	name strings.Builder
+	args strings.Builder
 }
 
 func parseChatStream(r io.Reader, onDelta func(kind, text string)) (oaiMessage, error) {
@@ -92,13 +92,14 @@ func parseChatStream(r io.Reader, onDelta func(kind, text string)) (oaiMessage, 
 	var content strings.Builder
 	calls := map[int]*callAcc{}
 	var order []int
+	var finished bool
 	for {
 		line, err := reader.ReadString('\n')
 		if len(line) > 4<<20 {
 			return oaiMessage{}, fmt.Errorf("stream line is too large")
 		}
 		if len(line) > 0 {
-			done, err := applyStreamLine(line, &content, calls, &order, onDelta)
+			done, err := applyStreamLine(line, &content, calls, &order, &finished, onDelta)
 			if err != nil {
 				return oaiMessage{}, err
 			}
@@ -107,7 +108,10 @@ func parseChatStream(r io.Reader, onDelta func(kind, text string)) (oaiMessage, 
 			}
 		}
 		if err == io.EOF {
-			break
+			if finished {
+				break
+			}
+			return oaiMessage{}, &responseError{io.ErrUnexpectedEOF}
 		}
 		if err != nil {
 			return oaiMessage{}, err
@@ -123,15 +127,15 @@ func parseChatStream(r io.Reader, onDelta func(kind, text string)) (oaiMessage, 
 			ID:   acc.id,
 			Type: acc.typ,
 			Function: functionCall{
-				Name:      acc.name,
-				Arguments: functionArguments(argumentString(functionArguments(acc.args))),
+				Name:      acc.name.String(),
+				Arguments: functionArguments(argumentString(functionArguments(acc.args.String()))),
 			},
 		})
 	}
 	return normalizeMessage(msg), nil
 }
 
-func applyStreamLine(line string, content *strings.Builder, calls map[int]*callAcc, order *[]int, onDelta func(kind, text string)) (bool, error) {
+func applyStreamLine(line string, content *strings.Builder, calls map[int]*callAcc, order *[]int, finished *bool, onDelta func(kind, text string)) (bool, error) {
 	line = strings.TrimRight(line, "\r\n")
 	if line == "" || strings.HasPrefix(line, ":") {
 		return false, nil
@@ -148,7 +152,8 @@ func applyStreamLine(line string, content *strings.Builder, calls map[int]*callA
 	}
 	var chunk struct {
 		Choices []struct {
-			Delta struct {
+			FinishReason *string `json:"finish_reason"`
+			Delta        struct {
 				Content          *string `json:"content"`
 				ReasoningContent *string `json:"reasoning_content"`
 				Reasoning        *string `json:"reasoning"`
@@ -169,10 +174,10 @@ func applyStreamLine(line string, content *strings.Builder, calls map[int]*callA
 		} `json:"error"`
 	}
 	if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-		return false, fmt.Errorf("stream chunk: %w", err)
+		return false, &responseError{fmt.Errorf("stream chunk: %w", err)}
 	}
 	if chunk.Error != nil && chunk.Error.Message != "" {
-		return false, fmt.Errorf("%s", chunk.Error.Message)
+		return false, &responseError{fmt.Errorf("%s", chunk.Error.Message)}
 	}
 	if len(chunk.Choices) == 0 {
 		return false, nil
@@ -201,10 +206,10 @@ func applyStreamLine(line string, content *strings.Builder, calls map[int]*callA
 			acc.typ = tc.Type
 		}
 		if tc.Function.Name != "" {
-			acc.name += tc.Function.Name
+			acc.name.WriteString(tc.Function.Name)
 		}
 		if tc.Function.Arguments != "" {
-			acc.args += tc.Function.Arguments
+			acc.args.WriteString(tc.Function.Arguments)
 		}
 	}
 	if choice.Message.Content != nil && content.Len() == 0 {
@@ -213,14 +218,17 @@ func applyStreamLine(line string, content *strings.Builder, calls map[int]*callA
 	}
 	if len(choice.Message.ToolCalls) > 0 && len(calls) == 0 {
 		for i, call := range choice.Message.ToolCalls {
-			calls[i] = &callAcc{
-				id:   call.ID,
-				typ:  call.Type,
-				name: call.Function.Name,
-				args: string(call.Function.Arguments),
-			}
+			acc := &callAcc{id: call.ID, typ: call.Type}
+			acc.name.WriteString(call.Function.Name)
+			acc.args.WriteString(string(call.Function.Arguments))
+			calls[i] = acc
 			*order = append(*order, i)
 		}
+	}
+	// Usage can arrive after finish_reason. Keep consuming through [DONE] or
+	// EOF so the host can account for the complete response.
+	if choice.FinishReason != nil && *choice.FinishReason != "" {
+		*finished = true
 	}
 	return false, nil
 }

@@ -32,19 +32,20 @@ func (t Tools) Run(ctx context.Context, name, raw string) (string, bool) {
 		limit = protocol.OutputLimitBytes
 	}
 	var args struct {
-		Command    string `json:"command"`
-		Path       string `json:"path"`
-		Content    string `json:"content"`
-		ResultID   string `json:"result_id"`
-		Offset     int64  `json:"offset"`
-		Limit      int    `json:"limit"`
-		OldString  string `json:"old_string"`
-		NewString  string `json:"new_string"`
-		ReplaceAll bool   `json:"replace_all"`
-		Pattern    string `json:"pattern"`
-		Include    string `json:"include"`
-		MaxResults int    `json:"max_results"`
-		Query      string `json:"query"`
+		Command    string   `json:"command"`
+		Path       string   `json:"path"`
+		Paths      []string `json:"paths"`
+		Content    string   `json:"content"`
+		ResultID   string   `json:"result_id"`
+		Offset     int64    `json:"offset"`
+		Limit      int      `json:"limit"`
+		OldString  string   `json:"old_string"`
+		NewString  string   `json:"new_string"`
+		ReplaceAll bool     `json:"replace_all"`
+		Pattern    string   `json:"pattern"`
+		Include    string   `json:"include"`
+		MaxResults int      `json:"max_results"`
+		Query      string   `json:"query"`
 	}
 	if strings.TrimSpace(raw) != "" {
 		if err := json.Unmarshal([]byte(raw), &args); err != nil {
@@ -79,6 +80,8 @@ func (t Tools) Run(ctx context.Context, name, raw string) (string, bool) {
 		output, ok = t.writeFile(args.Path, args.Content)
 	case "edit_file":
 		output, ok = t.editFile(args.Path, args.OldString, args.NewString, args.ReplaceAll)
+	case "create_archive":
+		output, ok = t.createArchive(ctx, args.Path, args.Paths)
 	case "search":
 		output, ok = t.search(args.Pattern, args.Path, args.Include, args.MaxResults)
 	case "web_search":

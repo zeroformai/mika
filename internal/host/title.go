@@ -228,7 +228,11 @@ func (s *Server) summarizeConversationTitle(ctx context.Context, id string) (str
 	if transcript == "" {
 		return task.Title, nil
 	}
-	title, err := completeTitle(ctx, s.models, s.cfg.OpenAIBaseURL, s.cfg.OpenAIAPIKey, s.cfg.OpenAIModel, id, transcript)
+	model := s.cfg.OpenAIModel
+	if s.taskChatModel(id) == modelLite {
+		model = modelLite
+	}
+	title, err := completeTitle(ctx, s.meteredModels(task), s.cfg.OpenAIBaseURL, s.cfg.OpenAIAPIKey, model, id, transcript)
 	if err != nil {
 		return task.Title, err
 	}

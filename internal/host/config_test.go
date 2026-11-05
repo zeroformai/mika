@@ -10,6 +10,21 @@ import (
 	"mika/internal/mcpclient"
 )
 
+func TestUltraConfig(t *testing.T) {
+	t.Setenv("MIKA_ULTRA_API_KEY", "ultra-test-key")
+	t.Setenv("MIKA_ULTRA_BASE_URL", "https://ultra.example/v1/")
+	t.Setenv("MIKA_ULTRA_CONTEXT_TOKENS", "")
+	cfg := Load(t.TempDir())
+	provider := cfg.forModel(modelUltra)
+	if provider.OpenAIModel != modelUltra || provider.OpenAIBaseURL != "https://ultra.example/v1" || provider.OpenAIAPIKey != "ultra-test-key" || provider.ContextTokens != 1_000_000 {
+		t.Fatal("Ultra configuration did not select its own credentials and 1M window")
+	}
+	t.Setenv("MIKA_ULTRA_CONTEXT_TOKENS", "0")
+	if cfg := Load(t.TempDir()); cfg.UltraContextTokens != 0 {
+		t.Fatal("Ultra automatic metadata mode was ignored")
+	}
+}
+
 func TestContextBudgetIsPassedToContainer(t *testing.T) {
 	t.Setenv("MIKA_CONTEXT_TOKENS", "64000")
 	t.Setenv("MIKA_WORKING_CONTEXT_TOKENS", "12000")

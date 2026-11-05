@@ -18,7 +18,7 @@ func TestCaptchaRequiredForBothAuthActions(t *testing.T) {
 		t.Run(action, func(t *testing.T) {
 			s, handler := securityServer(t)
 			s.cfg.CaptchaEnabled = true
-			securityAccount(t, s, "existing@example.com", "valid-password")
+			securityAccount(t, s, "existing@example.com", "valid-password1")
 			calls := 0
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls++
@@ -41,7 +41,10 @@ func TestCaptchaRequiredForBothAuthActions(t *testing.T) {
 			if action == "register" {
 				email = "new@example.com"
 			}
-			form := url.Values{"email": {email}, "password": {"valid-password"}}
+			form := url.Values{"email": {email}, "password": {"valid-password1"}}
+			if action == "register" {
+				form.Set("confirm_password", "valid-password1")
+			}
 			for _, tokens := range [][]string{nil, {""}, {"invalid"}, {strings.Repeat("a", 64), strings.Repeat("b", 64)}} {
 				form["captcha_token"] = tokens
 				rec := postForm(handler, "/"+action, form)
@@ -59,7 +62,11 @@ func TestCaptchaRequiredForBothAuthActions(t *testing.T) {
 				}
 			}
 			rec := postForm(handler, "/"+action, form)
-			if rec.Code != http.StatusSeeOther || cookieNamed(rec, sessionCookieName) == nil {
+			cookieName := sessionCookieName
+			if action == "register" {
+				cookieName = emailChallengeCookie
+			}
+			if rec.Code != http.StatusSeeOther || cookieNamed(rec, cookieName) == nil {
 				t.Fatalf("valid token rejected: %d %s", rec.Code, rec.Body.String())
 			}
 			replay := postForm(handler, "/"+action, form)
@@ -92,7 +99,7 @@ func TestCaptchaVerifierFailsClosed(t *testing.T) {
 			defer upstream.Close()
 			s.captcha = &captchaService{url: upstream.URL, secret: "private-test-secret", client: upstream.Client()}
 			rec := postForm(handler, "/register", url.Values{
-				"email": {"new@example.com"}, "password": {"valid-password"}, "captcha_token": {strings.Repeat("a", 64)},
+				"email": {"new@example.com"}, "password": {"valid-password1"}, "confirm_password": {"valid-password1"}, "captcha_token": {strings.Repeat("a", 64)},
 			})
 			want := http.StatusServiceUnavailable
 			if tc.name == "rejected" {
@@ -109,7 +116,7 @@ func TestCaptchaVerifierFailsClosed(t *testing.T) {
 			for _, service := range []*captchaService{s.captcha, nil} {
 				s.captcha = service
 				rec = postForm(handler, "/login", url.Values{
-					"email": {"new@example.com"}, "password": {"valid-password"}, "captcha_token": {strings.Repeat("a", 64)},
+					"email": {"new@example.com"}, "password": {"valid-password1"}, "captcha_token": {strings.Repeat("a", 64)},
 				})
 				if rec.Code != 503 {
 					t.Fatalf("unavailable service: %d", rec.Code)
@@ -147,7 +154,7 @@ func TestCaptchaProxyProtectsPrivateRoutesAndHeaders(t *testing.T) {
 	if rec := request(handler, req); rec.Code != 200 || calls != 1 {
 		t.Fatalf("proxy = %d, calls = %d", rec.Code, calls)
 	}
-	for _, path := range []string{"/captcha/v1/siteverify", "/captcha/v1/unknown", "/captcha/assets/../src/core.js"} {
+	for _, path := range []string{"/captcha/v1/siteverify", "/captcha/v1/reputation", "/captcha/v1/unknown", "/captcha/assets/../src/core.js"} {
 		rec := postForm(handler, path, url.Values{})
 		if rec.Code == 200 || calls != 1 {
 			t.Fatalf("private route forwarded: %s = %d", path, rec.Code)
@@ -161,6 +168,43 @@ func TestCaptchaProxyProtectsPrivateRoutesAndHeaders(t *testing.T) {
 	large := httptest.NewRequest("POST", "/captcha/v1/verify", strings.NewReader(strings.Repeat("x", 65537)))
 	if rec := request(handler, large); rec.Code != 413 || calls != 1 {
 		t.Fatal("oversized request reached captcha")
+	}
+}
+
+func TestCaptchaProxyForwardsPowBrowserContext(t *testing.T) {
+	s, handler := securityServer(t)
+	s.cfg.CaptchaEnabled = true
+	body := `{"hints":{"dpr":1,"sw":1920,"sh":1080,"tz":-480,"lang":["zh-CN"]}}`
+	headers := map[string]string{
+		"User-Agent": "Mozilla/5.0", "Accept": "application/json", "Accept-Language": "zh-CN",
+		"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty", "Sec-CH-UA-Mobile": "?0",
+	}
+	calls := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Method != "POST" || r.URL.RequestURI() != "/captcha/v1/pow?action=login" {
+			t.Errorf("wrong PoW request: %s %s", r.Method, r.URL.RequestURI())
+		}
+		got, _ := io.ReadAll(r.Body)
+		if string(got) != body {
+			t.Errorf("browser hints changed: %s", got)
+		}
+		for name, value := range headers {
+			if r.Header.Get(name) != value {
+				t.Errorf("browser context %s = %q", name, r.Header.Get(name))
+			}
+		}
+		writeJSON(w, 200, map[string]string{"prefix": "test"})
+	}))
+	defer upstream.Close()
+	s.captcha = &captchaService{url: upstream.URL, client: upstream.Client()}
+	req := httptest.NewRequest("POST", "/captcha/v1/pow?action=login", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	for name, value := range headers {
+		req.Header.Set(name, value)
+	}
+	if rec := request(handler, req); rec.Code != 200 || calls != 1 {
+		t.Fatalf("POST PoW proxy = %d, calls = %d", rec.Code, calls)
 	}
 }
 
@@ -188,10 +232,27 @@ func TestLocalCaptchaProcessAndLifecycle(t *testing.T) {
 	}
 	pow := request(handler, httptest.NewRequest("GET", "/captcha/v1/pow?action=login", nil))
 	var proof struct {
-		Bits int `json:"bits"`
+		Bits  int `json:"bits"`
+		Agent struct {
+			Ticket string `json:"ticket"`
+		} `json:"agent"`
 	}
 	if err := json.Unmarshal(pow.Body.Bytes(), &proof); err != nil || proof.Bits != 20 {
 		t.Fatalf("real service PoW configuration: %s", pow.Body.String())
+	}
+	compatBody, err := json.Marshal(map[string]string{"action": "login", "ticket": proof.Agent.Ticket, "source": "fallback-api"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	compatReq := httptest.NewRequest("POST", "/captcha/v1/compat", strings.NewReader(string(compatBody)))
+	compatReq.Header.Set("Content-Type", "application/json")
+	compat := request(handler, compatReq)
+	var detection struct {
+		Code string `json:"code"`
+		Bot  bool   `json:"bot"`
+	}
+	if err := json.Unmarshal(compat.Body.Bytes(), &detection); err != nil || compat.Code != http.StatusForbidden || detection.Code != "BOT_DETECTED" || !detection.Bot {
+		t.Fatalf("round-bound agent report not forwarded: %d %s", compat.Code, compat.Body.String())
 	}
 	service.close()
 	select {

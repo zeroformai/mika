@@ -126,3 +126,43 @@ func TestInvalidModelMetadataStopsBeforeCompletion(t *testing.T) {
 		})
 	}
 }
+
+func TestContextWindowFollowsTurnModelAndRejectsOldCache(t *testing.T) {
+	calls := 0
+	fail := false
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if fail {
+			http.Error(w, "unavailable", 503)
+			return
+		}
+		model := r.Header.Get("X-Mika-Turn-Model")
+		window := 1_000_000
+		if model == "stub" {
+			window = 4000
+		}
+		_ = json.NewEncoder(w).Encode(protocol.ModelContext{Model: model, ContextTokens: window, Source: "test"})
+	}))
+	defer upstream.Close()
+	ag := testAgent(t, upstream.URL, 1)
+	ag.cfg.ContextTokens = 0
+	for _, model := range []string{"stub", "gpt-6.1-sol", "stub"} {
+		ag.turnModel = model
+		window, err := ag.contextWindow(t.Context())
+		want := 1_000_000
+		if model == "stub" {
+			want = 4000
+		}
+		if err != nil || window != want {
+			t.Fatalf("model=%s window=%d err=%v", model, window, err)
+		}
+	}
+	if calls != 3 {
+		t.Fatalf("model switch reused stale context: calls=%d", calls)
+	}
+	fail = true
+	ag.turnModel = "gpt-6.1-sol"
+	if _, err := ag.contextWindow(t.Context()); err == nil {
+		t.Fatal("metadata failure reused another model's window")
+	}
+}

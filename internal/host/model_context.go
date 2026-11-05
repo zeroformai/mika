@@ -68,12 +68,17 @@ func (m modelMetadata) contextInfo(model, source string) (protocol.ModelContext,
 
 // Concurrent tasks share a lookup. Canceling one caller does not cancel the
 // lookup for other tasks; failures expire quickly instead of becoming defaults.
-func (s *Server) modelContext(ctx context.Context) (protocol.ModelContext, error) {
-	if s.cfg.ContextTokens != 0 {
-		return protocol.ModelContext{Model: s.cfg.OpenAIModel, ContextTokens: s.cfg.ContextTokens, Source: "MIKA_CONTEXT_TOKENS"}, nil
+func (s *Server) modelContext(ctx context.Context, models ...string) (protocol.ModelContext, error) {
+	cfg := s.cfg.forModel(models...)
+	if cfg.ContextTokens != 0 {
+		source := "MIKA_CONTEXT_TOKENS"
+		if cfg.OpenAIModel == modelUltra && cfg.UltraContextTokens != 0 {
+			source = "MIKA_ULTRA_CONTEXT_TOKENS"
+		}
+		return protocol.ModelContext{Model: cfg.OpenAIModel, ContextTokens: cfg.ContextTokens, Source: source}, nil
 	}
-	key := s.cfg.OpenAIBaseURL + "\x00" + s.cfg.OpenAIModel
-	cached, fetchedAt := s.readModelContextCache()
+	key := cfg.OpenAIBaseURL + "\x00" + cfg.OpenAIModel
+	cached, fetchedAt := s.readModelContextCache(cfg.OpenAIModel)
 	for {
 		call := &modelContextCall{done: make(chan struct{}), cached: cached}
 		actual, loaded := s.contextFlight.LoadOrStore(key, call)
@@ -87,7 +92,7 @@ func (s *Server) modelContext(ctx context.Context) (protocol.ModelContext, error
 			go func() {
 				runCtx, cancel := context.WithTimeout(context.Background(), modelContextLookupTimeout)
 				defer cancel()
-				call.value, call.err = s.lookupModelContext(runCtx)
+				call.value, call.err = s.lookupModelContext(runCtx, cfg.OpenAIModel)
 				ttl := modelContextTTL
 				if call.err != nil {
 					ttl = modelContextRetryTTL
@@ -95,7 +100,7 @@ func (s *Server) modelContext(ctx context.Context) (protocol.ModelContext, error
 						log.Printf("模型上下文元数据刷新失败，沿用已验证缓存: %v", call.err)
 						call.value, call.err = call.cached, nil
 					}
-				} else if err := s.writeModelContextCache(call.value); err != nil {
+				} else if err := s.writeModelContextCache(call.value, cfg.OpenAIModel); err != nil {
 					// A read-only or full cache directory must not reject valid metadata.
 					log.Printf("保存模型上下文缓存: %v", err)
 				}
@@ -130,13 +135,14 @@ func (s *Server) modelContext(ctx context.Context) (protocol.ModelContext, error
 	}
 }
 
-func (s *Server) lookupModelContext(ctx context.Context) (protocol.ModelContext, error) {
-	base := strings.TrimRight(s.cfg.OpenAIBaseURL, "/")
-	model := s.cfg.OpenAIModel
+func (s *Server) lookupModelContext(ctx context.Context, models ...string) (protocol.ModelContext, error) {
+	cfg := s.cfg.forModel(models...)
+	base := strings.TrimRight(cfg.OpenAIBaseURL, "/")
+	model := cfg.OpenAIModel
 	var list struct {
 		Data []modelMetadata `json:"data"`
 	}
-	if err := s.fetchModelJSON(ctx, base+"/models", s.cfg.OpenAIAPIKey, &list); err == nil {
+	if err := s.fetchModelJSON(ctx, base+"/models", cfg.OpenAIAPIKey, &list); err == nil {
 		for _, entry := range list.Data {
 			if entry.ID == model {
 				if info, ok := entry.contextInfo(model, base+"/models"); ok {
@@ -150,7 +156,7 @@ func (s *Server) lookupModelContext(ctx context.Context) (protocol.ModelContext,
 	}
 	detailURL := base + "/models/" + url.PathEscape(model)
 	var detail modelMetadata
-	if err := s.fetchModelJSON(ctx, detailURL, s.cfg.OpenAIAPIKey, &detail); err == nil && detail.ID == model {
+	if err := s.fetchModelJSON(ctx, detailURL, cfg.OpenAIAPIKey, &detail); err == nil && detail.ID == model {
 		if info, ok := detail.contextInfo(model, detailURL); ok {
 			return info, nil
 		}
@@ -242,7 +248,13 @@ func (s *Server) proxyModelContext(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.modelTask(w, r); !ok {
 		return
 	}
-	info, err := s.modelContext(r.Context())
+	model := s.cfg.OpenAIModel
+	// Older agents validate against their startup model and send no header.
+	// Updated agents always identify the active turn, even when it is queued.
+	if selected := r.Header.Get("X-Mika-Turn-Model"); allowedChatModel(selected) {
+		model = selected
+	}
+	info, err := s.modelContext(r.Context(), model)
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
 		return

@@ -62,12 +62,12 @@ func TestAuthGatesTasksByUser(t *testing.T) {
 		t.Fatalf("login page = %d %s", rec.Code, rec.Body.String())
 	}
 
-	rec = postForm(handler, "/register", url.Values{"email": {"a@example.com"}, "password": {"short"}})
+	rec = postForm(handler, "/register", url.Values{"email": {"a@example.com"}, "password": {"short"}, "confirm_password": {"short"}})
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "密码至少要 8 位") {
 		t.Fatalf("short password = %d %s", rec.Code, rec.Body.String())
 	}
 
-	rec = postForm(handler, "/register", url.Values{"email": {"a@example.com"}, "password": {"password-a"}})
+	rec = completeRegistration(t, server, handler, "a@example.com", "password-a1")
 	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/" {
 		t.Fatalf("register = %d %s", rec.Code, rec.Header().Get("Location"))
 	}
@@ -91,7 +91,7 @@ func TestAuthGatesTasksByUser(t *testing.T) {
 		t.Fatalf("list = %d %s", listed.Code, listed.Body.String())
 	}
 
-	otherReg := postForm(handler, "/register", url.Values{"email": {"b@example.com"}, "password": {"password-b"}})
+	otherReg := completeRegistration(t, server, handler, "b@example.com", "password-b1")
 	otherCookie := cookieNamed(otherReg, sessionCookieName)
 	if otherReg.Code != http.StatusSeeOther || otherCookie == nil {
 		t.Fatalf("other register = %d", otherReg.Code)
@@ -110,12 +110,12 @@ func TestAuthGatesTasksByUser(t *testing.T) {
 	if wrong.Code != http.StatusUnauthorized || cookieNamed(wrong, sessionCookieName) != nil || !strings.Contains(wrong.Body.String(), "邮箱或密码不正确") {
 		t.Fatalf("wrong password = %d cookies = %v body = %s", wrong.Code, wrong.Result().Cookies(), wrong.Body.String())
 	}
-	taken := postForm(handler, "/register", url.Values{"email": {"A@Example.com"}, "password": {"password-c"}})
+	taken := postForm(handler, "/register", url.Values{"email": {"A@Example.com"}, "password": {"password-c1"}, "confirm_password": {"password-c1"}})
 	if taken.Code != http.StatusConflict || !strings.Contains(taken.Body.String(), "这个邮箱已经注册") {
 		t.Fatalf("duplicate = %d %s", taken.Code, taken.Body.String())
 	}
 
-	cross := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(url.Values{"email": {"a@example.com"}, "password": {"password-a"}}.Encode()))
+	cross := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(url.Values{"email": {"a@example.com"}, "password": {"password-a1"}}.Encode()))
 	cross.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	cross.Header.Set("Origin", "https://evil.example")
 	cross.Host = "agent.example"

@@ -4,13 +4,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"html"
 	"html/template"
+	"io"
 	"mime"
 	"net/http"
 	"net/mail"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -34,10 +37,19 @@ var (
 
 // SessionUser is the signed-in local account.
 type SessionUser struct {
-	ID        string
-	Email     string
-	FirstName string
-	LastName  string
+	ID                        string
+	Email                     string
+	Username                  string
+	FirstName                 string
+	LastName                  string
+	PasswordUpgradeRequired   bool
+	EmailVerified             bool
+	LoginEmailVerification    bool
+	EmailVerificationRequired bool
+}
+
+func (u SessionUser) emailVerificationComplete() bool {
+	return u.EmailVerified && !u.EmailVerificationRequired
 }
 
 type userContextKey struct{}
@@ -54,7 +66,7 @@ func currentUser(r *http.Request) (SessionUser, bool) {
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if user, err := s.readSession(r); err == nil && user.ID != "" {
-		http.Redirect(w, r, "/", http.StatusFound)
+		http.Redirect(w, r, authDestination(user.emailVerificationComplete()), http.StatusFound)
 		return
 	}
 	s.renderAuth(w, http.StatusOK, "login", "", "")
@@ -83,17 +95,19 @@ func (s *Server) loginPost(w http.ResponseWriter, r *http.Request) {
 		s.renderAuth(w, http.StatusUnauthorized, "login", email, "邮箱或密码不正确")
 		return
 	}
-	if err := s.startSession(w, r, user.ID); err != nil {
+	verificationRequired := user.LoginEmailVerification || user.EmailVerifiedAt == ""
+	if err := s.startSessionWithVerification(w, r, user.ID, passwordProblem(password) != "", verificationRequired); err != nil {
 		writeAuthMessage(w, http.StatusInternalServerError, "登录暂时不可用")
 		return
 	}
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	http.SetCookie(w, s.authCookie(r, emailChallengeCookie, "", -time.Second))
+	http.Redirect(w, r, authDestination(!verificationRequired), http.StatusSeeOther)
 }
 
 func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if user, err := s.readSession(r); err == nil && user.ID != "" {
-		http.Redirect(w, r, "/", http.StatusFound)
+		http.Redirect(w, r, authDestination(user.emailVerificationComplete()), http.StatusFound)
 		return
 	}
 	s.renderAuth(w, http.StatusOK, "register", "", "")
@@ -106,6 +120,14 @@ func (s *Server) registerPost(w http.ResponseWriter, r *http.Request) {
 	}
 	if message := passwordProblem(password); message != "" {
 		s.renderAuth(w, http.StatusBadRequest, "register", email, message)
+		return
+	}
+	if len(r.PostForm["confirm_password"]) != 1 || r.URL.Query().Has("confirm_password") || r.PostForm.Get("confirm_password") == "" {
+		s.renderAuth(w, http.StatusBadRequest, "register", email, "请在表单中填写确认密码")
+		return
+	}
+	if r.PostForm.Get("confirm_password") != password {
+		s.renderAuth(w, http.StatusBadRequest, "register", email, "两次输入的密码不一致")
 		return
 	}
 	release, ok := s.beginAuth(w, r, email)
@@ -121,20 +143,7 @@ func (s *Server) registerPost(w http.ResponseWriter, r *http.Request) {
 		writeAuthMessage(w, http.StatusInternalServerError, "注册暂时不可用")
 		return
 	}
-	user, err := s.store.CreateUser(email, string(hash))
-	if errors.Is(err, errEmailTaken) {
-		s.renderAuth(w, http.StatusConflict, "register", email, "这个邮箱已经注册")
-		return
-	}
-	if err != nil {
-		writeAuthMessage(w, http.StatusInternalServerError, "没能保存账号")
-		return
-	}
-	if err := s.startSession(w, r, user.ID); err != nil {
-		writeAuthMessage(w, http.StatusInternalServerError, "注册暂时不可用")
-		return
-	}
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	s.beginEmailRegistration(w, r, email, string(hash))
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
@@ -146,6 +155,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	http.SetCookie(w, s.authCookie(r, sessionCookieName, "", -time.Second))
+	http.SetCookie(w, s.authCookie(r, emailChallengeCookie, "", -time.Second))
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 
@@ -155,12 +165,140 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "需要登录"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{
-		"id":         user.ID,
-		"email":      user.Email,
-		"first_name": user.FirstName,
-		"last_name":  user.LastName,
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":                        user.ID,
+		"email":                     user.Email,
+		"email_verified":            user.EmailVerified,
+		"login_email_verification":  user.LoginEmailVerification,
+		"username":                  user.Username,
+		"first_name":                user.FirstName,
+		"last_name":                 user.LastName,
+		"password_upgrade_required": user.PasswordUpgradeRequired,
 	})
+}
+
+func (s *Server) dismissPasswordReminder(w http.ResponseWriter, r *http.Request) {
+	if _, ok := currentUser(r); !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "需要登录"})
+		return
+	}
+	// Older open tabs still call this endpoint when skipping. A skip only
+	// closes that prompt; password eligibility remains until a password change.
+	writeJSON(w, http.StatusOK, map[string]bool{"dismissed": true})
+}
+
+func (s *Server) updateProfile(w http.ResponseWriter, r *http.Request) {
+	user, ok := currentUser(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "需要登录"})
+		return
+	}
+	var body struct {
+		Username string `json:"username"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式不正确"})
+		return
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式不正确"})
+		return
+	}
+	if message := usernameUpdateProblem(body.Username, user.Username); message != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": message})
+		return
+	}
+	username := strings.Trim(body.Username, " ")
+	if err := s.store.UpdateUsername(user.ID, body.Username); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "用户名保存失败，请重试"})
+		return
+	}
+	if body.Username != user.Username {
+		user.Username = username
+	}
+	s.me(w, r.WithContext(withUser(r.Context(), user)))
+}
+
+func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
+	user, ok := currentUser(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "需要登录"})
+		return
+	}
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "请求格式不正确"})
+		return
+	}
+	var body struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+		ConfirmPassword string `json:"confirm_password"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxCredentialBytes))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式不正确"})
+		return
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式不正确"})
+		return
+	}
+	if body.CurrentPassword == "" || len(body.CurrentPassword) > maxPasswordBytes || !utf8.ValidString(body.CurrentPassword) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请填写有效的原密码"})
+		return
+	}
+	if message := passwordProblem(body.NewPassword); message != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": message})
+		return
+	}
+	if body.NewPassword != body.ConfirmPassword {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "两次输入的新密码不一致"})
+		return
+	}
+	// Share the existing account/IP limits and bcrypt concurrency budget. Return
+	// JSON here so the settings dialog can show a retry message in place.
+	release, retry := s.authLimits.acquire(authClientIP(r), user.Email, time.Now())
+	if retry > 0 {
+		seconds := int64((retry + time.Second - 1) / time.Second)
+		w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "请求过于频繁，请稍后重试"})
+		return
+	}
+	defer release()
+	_, oldHash, err := s.store.UserByEmail(user.Email)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "密码修改暂时不可用，请稍后重试"})
+		return
+	}
+	// Existing passwords are verified against their hash without applying the
+	// new creation policy, including passwords with no letters or no digits.
+	if !passwordMatches(oldHash, body.CurrentPassword) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "原密码不正确"})
+		return
+	}
+	newHash, err := bcrypt.GenerateFromPassword([]byte(body.NewPassword), bcrypt.DefaultCost)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "密码修改失败，请重试"})
+		return
+	}
+	cookie, err := r.Cookie(sessionCookieName)
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "需要登录"})
+		return
+	}
+	if err := s.store.ChangePassword(user.ID, oldHash, string(newHash), sessionKey(cookie.Value)); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "账号状态已变化，请刷新后重试"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "密码修改失败，请重试"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"message": "密码已修改，其他设备需重新登录"})
 }
 
 func (s *Server) home(w http.ResponseWriter, r *http.Request) {
@@ -180,6 +318,10 @@ func (s *Server) requireAPI(next http.HandlerFunc) http.HandlerFunc {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "需要登录"})
 			return
 		}
+		if !user.emailVerificationComplete() {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "请先验证邮箱", "code": "email_verification_required", "redirect": "/verify-email"})
+			return
+		}
 		next(w, r.WithContext(withUser(r.Context(), user)))
 	}
 }
@@ -194,6 +336,10 @@ func (s *Server) requirePage(next http.HandlerFunc) http.HandlerFunc {
 		}
 		if err != nil {
 			http.Redirect(w, r, "/login", http.StatusFound)
+			return
+		}
+		if !user.emailVerificationComplete() {
+			http.Redirect(w, r, "/verify-email", http.StatusFound)
 			return
 		}
 		next(w, r.WithContext(withUser(r.Context(), user)))
@@ -216,10 +362,15 @@ func (s *Server) readSession(r *http.Request) (SessionUser, error) {
 		return SessionUser{}, errSessionUnavailable
 	}
 	return SessionUser{
-		ID:        user.ID,
-		Email:     user.Email,
-		FirstName: user.FirstName,
-		LastName:  user.LastName,
+		ID:                        user.ID,
+		Email:                     user.Email,
+		Username:                  user.Username,
+		FirstName:                 user.FirstName,
+		LastName:                  user.LastName,
+		PasswordUpgradeRequired:   user.PasswordUpgradeRequired,
+		EmailVerified:             user.EmailVerifiedAt != "",
+		LoginEmailVerification:    user.LoginEmailVerification,
+		EmailVerificationRequired: user.EmailVerificationRequired,
 	}, nil
 }
 
@@ -231,7 +382,7 @@ func (s *Server) monitorStreamSession(r *http.Request, checks <-chan time.Time, 
 		case <-r.Context().Done():
 			return
 		case <-checks:
-			if _, err := s.readSession(r); err != nil {
+			if user, err := s.readSession(r); err != nil || !user.emailVerificationComplete() {
 				cancel()
 				return
 			}
@@ -240,6 +391,14 @@ func (s *Server) monitorStreamSession(r *http.Request, checks <-chan time.Time, 
 }
 
 func (s *Server) startSession(w http.ResponseWriter, r *http.Request, userID string) error {
+	return s.startSessionWithPasswordStatus(w, r, userID, false)
+}
+
+func (s *Server) startSessionWithPasswordStatus(w http.ResponseWriter, r *http.Request, userID string, upgradeRequired bool) error {
+	return s.startSessionWithVerification(w, r, userID, upgradeRequired, false)
+}
+
+func (s *Server) startSessionWithVerification(w http.ResponseWriter, r *http.Request, userID string, upgradeRequired, verificationRequired bool) error {
 	token, err := randomHex(32)
 	if err != nil {
 		return err
@@ -249,7 +408,7 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, userID str
 	if cookie, err := r.Cookie(sessionCookieName); err == nil {
 		previousHash = sessionKey(cookie.Value)
 	}
-	if err := s.store.replaceSession(userID, sessionKey(token), previousHash, expires); err != nil {
+	if err := s.store.replaceSessionWithVerification(userID, sessionKey(token), previousHash, expires, upgradeRequired, verificationRequired); err != nil {
 		return err
 	}
 	http.SetCookie(w, s.authCookie(r, sessionCookieName, token, sessionCookieTTL))
@@ -344,11 +503,22 @@ func validEmail(email string) bool {
 }
 
 func passwordProblem(password string) string {
+	if !utf8.ValidString(password) {
+		return "密码格式不正确"
+	}
 	if utf8.RuneCountInString(password) < minPasswordRunes {
 		return "密码至少要 8 位"
 	}
 	if len(password) > maxPasswordBytes {
 		return "密码太长"
+	}
+	hasLetter, hasDigit := false, false
+	for _, char := range password {
+		hasLetter = hasLetter || char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z'
+		hasDigit = hasDigit || char >= '0' && char <= '9'
+	}
+	if !hasLetter || !hasDigit {
+		return "密码需同时包含英文字母和数字"
 	}
 	return ""
 }
@@ -382,11 +552,11 @@ var authPage = template.Must(template.New("auth").Parse(`<!DOCTYPE html>
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16.png">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-  <link rel="stylesheet" href="/style.css?v=7">
+  <link rel="stylesheet" href="/style.css?v=9">
   {{if .Captcha}}
   <script defer src="/captcha/assets/captcha.js"></script>
-  <script defer src="/auth.js?v=1"></script>
   {{end}}
+  <script defer src="/auth.js?v=2"></script>
 </head>
 <body class="auth">
   <main class="auth-card">
@@ -401,7 +571,16 @@ var authPage = template.Must(template.New("auth").Parse(`<!DOCTYPE html>
       <label class="visually-hidden" for="email">电子邮箱</label>
       <input id="email" name="email" type="email" placeholder="电子邮箱" autocomplete="username" autocapitalize="none" spellcheck="false" required value="{{.Email}}">
       <label class="visually-hidden" for="password">密码</label>
-      <input id="password" name="password" type="password" placeholder="{{if eq .Mode "register"}}密码（至少 8 位）{{else}}密码{{end}}" required autocomplete="{{if eq .Mode "register"}}new-password{{else}}current-password{{end}}">
+      <input id="password" name="password" type="password" placeholder="密码" required autocomplete="{{if eq .Mode "register"}}new-password{{else}}current-password{{end}}" {{if eq .Mode "register"}}aria-describedby="password-requirements"{{end}}>
+      {{if eq .Mode "register"}}
+      <ul id="password-requirements" class="auth-password-requirements" aria-live="polite">
+        <li id="password-length"><span class="visually-hidden">未满足：</span>密码位数≥8位</li>
+        <li id="password-composition"><span class="visually-hidden">未满足：</span>包含英文字母、数字</li>
+      </ul>
+      <label class="visually-hidden" for="confirm-password">确认密码</label>
+      <input id="confirm-password" name="confirm_password" type="password" placeholder="确认密码" required autocomplete="new-password" aria-describedby="password-confirm-error">
+      <p id="password-confirm-error" class="auth-error auth-password-error" role="alert" hidden>两次输入的密码不一致</p>
+      {{end}}
       {{if .Captcha}}
       <div id="auth-captcha" data-action="{{.Mode}}" aria-label="安全验证"></div>
       <input type="hidden" name="captcha_token" id="captcha-token">
@@ -409,7 +588,7 @@ var authPage = template.Must(template.New("auth").Parse(`<!DOCTYPE html>
       <noscript><p class="auth-error">请启用 JavaScript 以完成安全验证。</p></noscript>
       {{end}}
       <button class="btn btn-primary auth-submit" type="submit" {{if .Captcha}}disabled{{end}}>
-        <span>{{if eq .Mode "register"}}注册{{else}}登录{{end}}</span>
+        <span>{{if eq .Mode "register"}}发送邮箱验证码{{else}}登录{{end}}</span>
         <svg class="auth-submit-icon" width="24" height="32" viewBox="0 0 24 32" fill="none" aria-hidden="true">
           <rect x="4" y="2" width="16" height="28" rx="4" stroke="currentColor" stroke-width="2"/>
           <path d="M5 24h14" stroke="currentColor" stroke-width="2"/>

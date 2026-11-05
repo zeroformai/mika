@@ -228,6 +228,55 @@ func TestPermanent400DoesNotRetry(t *testing.T) {
 	}
 }
 
+func TestCompletionRetriesSameViewAndNextRequestIncludesNewHistory(t *testing.T) {
+	quietRetrySleep(t)
+	var requests atomic.Int32
+	var firstBody string
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		switch requests.Add(1) {
+		case 1:
+			firstBody = string(body)
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		case 2:
+			if string(body) != firstBody {
+				t.Error("transient retry changed request contents")
+			}
+			replyContext(w, "done")
+		case 3:
+			var request struct{ Messages []oaiMessage }
+			if err := json.Unmarshal(body, &request); err != nil {
+				t.Error(err)
+			} else if *request.Messages[len(request.Messages)-1].Content != "new instruction" {
+				t.Error("next completion reused a stale request view")
+			}
+			replyContext(w, "done")
+		default:
+			t.Error("unexpected completion request")
+		}
+	}))
+	defer llm.Close()
+	a := testAgent(t, llm.URL, 2)
+	seedContext(t, a, 3, 16000)
+	a.cfg.ContextTokens = 1000000
+	if _, err := a.complete(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.appendInstruction("new instruction"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.complete(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 3 {
+		t.Fatalf("got %d requests", requests.Load())
+	}
+}
+
 func testAgent(t *testing.T, base string, steps int) *Agent {
 	t.Helper()
 	agent, err := New(Config{

@@ -2,184 +2,189 @@ package host
 
 import (
 	"encoding/json"
-	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
 )
 
-func TestMessageLimiterWindowsAndIsolation(t *testing.T) {
-	start := time.Now()
-	var l messageLimiter
-	for i := 0; i < messageBurstLimit; i++ {
-		if !l.allow("a", start, false) {
-			t.Fatal("ordinary burst rejected")
-		}
-	}
-	if l.allow("a", start, false) || !l.allow("b", start, false) {
-		t.Fatal("burst limit or account isolation failed")
-	}
-	if l.allow("a", start.Add(2*time.Minute), false) {
-		t.Fatal("challenge bypassed by waiting for the rate window")
-	}
-	if !l.allow("a", start.Add(2*time.Minute), true) {
-		t.Fatal("verified message rejected")
-	}
-	for i := 1; i < messageBurstLimit; i++ {
-		if !l.allow("a", start.Add(2*time.Minute), false) {
-			t.Fatal("proof did not reset quota")
-		}
-	}
-	if l.allow("a", start.Add(2*time.Minute), false) {
-		t.Fatal("proof provided unlimited exemption")
-	}
-	if !l.allow("a", start.Add(2*time.Minute+messageLimitIdle), false) {
-		t.Fatal("idle account did not expire")
-	}
-
-	l = messageLimiter{}
-	for i := 0; i < messageLimit; i++ {
-		if !l.allow("a", start.Add(time.Duration(i)*2500*time.Millisecond), false) {
-			t.Fatalf("normal paced send %d rejected", i)
-		}
-	}
-	if l.allow("a", start.Add(50*time.Second), false) {
-		t.Fatal("minute quota bypassed")
-	}
-	l = messageLimiter{}
-	for i := 0; i < 50; i++ {
-		if !l.allow("a", start.Add(time.Duration(i)*3*time.Second), false) {
-			t.Fatalf("expired sends kept in sliding window at %d", i)
-		}
-	}
+type messageConcurrencyFixture struct {
+	s        *Server
+	handler  http.Handler
+	session  *http.Cookie
+	other    *http.Cookie
+	tasks    []Task
+	mu       sync.Mutex
+	busy     map[string]bool
+	forwards int
 }
 
-func TestMessageLimiterConcurrentAndBounded(t *testing.T) {
-	var l messageLimiter
-	var accepted atomic.Int32
-	var wg sync.WaitGroup
-	start := time.Now()
-	for i := 0; i < 50; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if l.allow("a", start, false) {
-				accepted.Add(1)
-			}
-		}()
-	}
-	wg.Wait()
-	if accepted.Load() != messageBurstLimit {
-		t.Fatalf("concurrent sends admitted: %d", accepted.Load())
-	}
-	for i := 0; i < messageLimitUsers; i++ {
-		l.allow(fmt.Sprint(i), start, false)
-	}
-	if len(l.windows) != messageLimitUsers || l.allow("new", start, false) || !l.allow("new", start, true) {
-		t.Fatal("capacity must remain bounded and require proof")
-	}
-	if !l.allow("new", start.Add(messageLimitIdle), false) || len(l.windows) != 1 {
-		t.Fatal("idle windows not reclaimed")
-	}
-}
-
-func TestMessageCaptchaGatesPersistenceAndForwarding(t *testing.T) {
+func newMessageConcurrencyFixture(t *testing.T) *messageConcurrencyFixture {
+	t.Helper()
 	s, handler := securityServer(t)
 	user := securityAccount(t, s, "sender@example.com", "test-password")
-	otherUser := securityAccount(t, s, "other@example.com", "test-password")
-	forwarded := 0
+	other := securityAccount(t, s, "other@example.com", "test-password")
+	f := &messageConcurrencyFixture{s: s, handler: handler, busy: make(map[string]bool)}
+	f.session = securitySession(t, s, user)
+	f.other = securitySession(t, s, other)
 	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		forwarded++
-		if r.URL.Path != "/message" || r.Header.Get("X-Captcha-Token") != "" {
-			t.Error("unexpected forwarding or CAPTCHA token leaked to agent")
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		token := r.Header.Get("Authorization")
+		switch r.URL.Path {
+		case "/health":
+			writeJSON(w, 200, map[string]bool{"busy": f.busy[token]})
+		case "/message":
+			if r.Header.Get("X-Captcha-Token") != "" {
+				t.Error("CAPTCHA token leaked to agent")
+			}
+			f.busy[token] = true
+			f.forwards++
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			http.NotFound(w, r)
 		}
-		w.WriteHeader(http.StatusAccepted)
 	}))
-	defer agent.Close()
+	t.Cleanup(agent.Close)
 	_, portText, _ := net.SplitHostPort(agent.Listener.Addr().String())
 	port, _ := strconv.Atoi(portText)
 	s.quick = agent.Client()
-	var tasks []Task
-	for _, userID := range []string{user.ID, user.ID, otherUser.ID} {
+	for i := 0; i < 7; i++ {
+		userID := user.ID
+		if i == 6 {
+			userID = other.ID
+		}
 		task, err := s.store.Insert(userID, "")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := s.store.SetContainer(task.ID, "test-container", "running", port); err != nil {
+		if err := s.store.SetContainer(task.ID, "test", "running", port); err != nil {
 			t.Fatal(err)
 		}
-		tasks = append(tasks, task)
+		f.tasks = append(f.tasks, task)
 	}
-	session := securitySession(t, s, user)
-	other := securitySession(t, s, otherUser)
 	s.cfg.CaptchaEnabled = true
-	verifyCalls := 0
+	return f
+}
+
+func (f *messageConcurrencyFixture) post(index int, token string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/api/tasks/"+f.tasks[index].ID+"/messages", strings.NewReader(`{"content":"hello"}`))
+	if index == 6 {
+		req.AddCookie(f.other)
+	} else {
+		req.AddCookie(f.session)
+	}
+	if token != "" {
+		req.Header.Set("X-Captcha-Token", token)
+	}
+	return request(f.handler, req)
+}
+
+func TestMessageCaptchaConcurrencyThresholdAndRelease(t *testing.T) {
+	f := newMessageConcurrencyFixture(t)
+	for i := 0; i < messageConcurrentLimit; i++ {
+		if rec := f.post(i, ""); rec.Code != 202 {
+			t.Fatalf("send %d within limit: %d %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := f.post(3, ""); rec.Code != 429 || !strings.Contains(rec.Body.String(), "captcha_required") {
+		t.Fatalf("fourth task: %d %s", rec.Code, rec.Body.String())
+	}
+	if messages, _ := f.s.store.Messages(f.tasks[3].ID); len(messages) != 0 || f.forwards != 3 {
+		t.Fatal("blocked message persisted or forwarded")
+	}
+	if rec := f.post(6, ""); rec.Code != 202 {
+		t.Fatal("other account affected")
+	}
+	// Queueing on an already active task does not create a fourth task.
+	for i := 0; i < 25; i++ {
+		if rec := f.post(0, ""); rec.Code != 202 {
+			t.Fatalf("old frequency limit still active: %d", rec.Code)
+		}
+	}
+	f.mu.Lock()
+	f.busy["Bearer "+f.tasks[0].Token] = false
+	f.mu.Unlock()
+	if rec := f.post(3, ""); rec.Code != 202 {
+		t.Fatalf("finished task did not release slot: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestMessageCaptchaProofIsSingleUse(t *testing.T) {
+	f := newMessageConcurrencyFixture(t)
+	for i := 0; i < 3; i++ {
+		f.post(i, "")
+	}
+	calls := 0
 	used := false
 	verifier := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		verifyCalls++
+		calls++
 		var body map[string]string
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Error(err)
 		}
 		if r.URL.Path != "/captcha/v1/siteverify" || r.Header.Get("Authorization") != "Bearer secret" || body["action"] != "message" || body["ip"] != "192.0.2.1" {
-			t.Errorf("incorrect private verification: %v", body)
+			t.Errorf("incorrect verification binding: %v", body)
 		}
 		valid := body["token"] == strings.Repeat("a", 64) && !used
-		if valid {
-			used = true
-		}
-		writeJSON(w, http.StatusOK, map[string]bool{"success": valid})
+		used = used || valid
+		writeJSON(w, 200, map[string]bool{"success": valid})
 	}))
 	defer verifier.Close()
-	s.captcha = &captchaService{url: verifier.URL, secret: "secret", client: verifier.Client()}
-	post := func(task Task, token string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, "/api/tasks/"+task.ID+"/messages", strings.NewReader(`{"content":"hello"}`))
-		req.AddCookie(session)
-		if token != "" {
-			req.Header.Set("X-Captcha-Token", token)
-		}
-		return request(handler, req)
-	}
-	for i := 0; i < messageBurstLimit; i++ {
-		if rec := post(tasks[0], ""); rec.Code != http.StatusAccepted {
-			t.Fatalf("normal send: %d %s", rec.Code, rec.Body.String())
-		}
-	}
+	f.s.captcha = &captchaService{url: verifier.URL, secret: "secret", client: verifier.Client()}
 	for _, token := range []string{"", "invalid", strings.Repeat("b", 64)} {
-		if rec := post(tasks[1], token); rec.Code != 429 || !strings.Contains(rec.Body.String(), "captcha_required") {
-			t.Fatalf("cross-task CAPTCHA bypass: %d %s", rec.Code, rec.Body.String())
+		if rec := f.post(3, token); rec.Code != 429 {
+			t.Fatalf("bad proof accepted: %d", rec.Code)
 		}
 	}
-	if messages, _ := s.store.Messages(tasks[1].ID); len(messages) != 0 || forwarded != messageBurstLimit || verifyCalls != 1 {
-		t.Fatal("rejected message persisted, forwarded, or malformed proof reached verifier")
+	if calls != 1 {
+		t.Fatal("malformed token reached verifier")
 	}
-	if rec := authed(handler, http.MethodPost, "/api/tasks/"+tasks[2].ID+"/messages", strings.NewReader(`{"content":"other"}`), other); rec.Code != http.StatusAccepted {
-		t.Fatal("another user's quota affected")
+	if rec := f.post(3, strings.Repeat("a", 64)); rec.Code != 202 {
+		t.Fatalf("valid proof rejected: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := post(tasks[1], strings.Repeat("a", 64)); rec.Code != http.StatusAccepted {
-		t.Fatalf("proof rejected: %d %s", rec.Code, rec.Body.String())
-	}
-	if messages, _ := s.store.Messages(tasks[1].ID); len(messages) != 1 {
+	if messages, _ := f.s.store.Messages(f.tasks[3].ID); len(messages) != 1 {
 		t.Fatal("verified message not persisted exactly once")
 	}
-	for i := 1; i < messageBurstLimit; i++ {
-		post(tasks[0], "")
+	if rec := f.post(4, strings.Repeat("a", 64)); rec.Code != 429 {
+		t.Fatal("spent proof accepted")
 	}
-	if rec := post(tasks[0], strings.Repeat("a", 64)); rec.Code != 429 {
-		t.Fatal("spent token accepted")
-	}
-	s.captcha = nil
-	if rec := post(tasks[0], strings.Repeat("c", 64)); rec.Code != 503 {
+	f.s.captcha = nil
+	if rec := f.post(4, strings.Repeat("c", 64)); rec.Code != 503 {
 		t.Fatal("missing verifier bypassed")
 	}
-	s.cfg.CaptchaEnabled = false
-	if rec := post(tasks[0], ""); rec.Code != http.StatusAccepted {
-		t.Fatal("development disable flag ignored")
+	f.s.cfg.CaptchaEnabled = false
+	if rec := f.post(4, ""); rec.Code != 202 {
+		t.Fatal("development disable ignored")
+	}
+}
+
+func TestSimultaneousMessagesCannotBypassConcurrencyCaptcha(t *testing.T) {
+	f := newMessageConcurrencyFixture(t)
+	start := make(chan struct{})
+	results := make(chan int, 6)
+	for i := 0; i < 6; i++ {
+		go func(index int) {
+			<-start
+			results <- f.post(index, "").Code
+		}(i)
+	}
+	close(start)
+	accepted, challenged := 0, 0
+	for i := 0; i < 6; i++ {
+		switch code := <-results; code {
+		case 202:
+			accepted++
+		case 429:
+			challenged++
+		default:
+			t.Errorf("unexpected status: %d", code)
+		}
+	}
+	if accepted != 3 || challenged != 3 {
+		t.Fatalf("accepted=%d challenged=%d", accepted, challenged)
 	}
 }

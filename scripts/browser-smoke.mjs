@@ -34,6 +34,8 @@ const KEEP = process.argv.includes("--keep");
 const RUN_TAG = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
 const RUN_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "mika-smoke-"));
 const GO_CACHE = path.join(os.tmpdir(), "mika-smoke-gocache");
+let smtpMock;
+const smtpCodes = new Map();
 const STATIC_SRC = path.join(ROOT, "static");
 const EVIDENCE_LIMIT = 900;
 
@@ -81,6 +83,7 @@ function degrade(name, kind, evidence) {
 
 // 浏览器不可用（如 DSH 受限沙箱阻断 Chrome Mojo 命名管道）时跳过的断言。
 const BROWSER_CHECK_NAMES = [
+  ["注册密码要求、确认密码与移动端布局", "feature"],
   ["登录页渲染（含注册入口）", "core"],
   ["法务页面可滚动（用户协议 + 隐私政策）", "core"],
   ["首页加载（session 注入 + boot 完成）", "core"],
@@ -104,6 +107,13 @@ const BROWSER_CHECK_NAMES = [
   ["Notification API 可用性（信息，不强制弹窗）", "core"],
   ["截图文件生成", "core"],
   ["无未捕获异常 / console.error", "core"],
+  ["头像设置入口、分类与关闭", "feature"],
+  ["用户名编辑弹窗、保存与刷新", "feature"],
+  ["设置偏好持久化与发送快捷键", "feature"],
+  ["移动端设置与编辑弹窗", "feature"],
+  ["设置弹窗进出场动画与减少动态效果", "feature"],
+  ["修改密码校验、保存与重新登录", "feature"],
+  ["旧密码登录安全提醒、跳过与前往修改", "feature"],
 ];
 
 function skipBrowserChecks(reason) {
@@ -241,6 +251,12 @@ function cleanEnv(extra) {
   const env = { ...process.env, ...extra };
   // This broad UI suite creates test accounts directly; captcha has its own integration suite.
   env.MIKA_CAPTCHA_ENABLED = "false";
+  // Never inherit real SMTP credentials into an automated UI run.
+  for (const key of Object.keys(env)) if (key.startsWith('MIKA_SMTP_')) delete env[key];
+  if (smtpMock) Object.assign(env, {
+    MIKA_SMTP_HOST: '127.0.0.1', MIKA_SMTP_PORT: String(smtpMock.address().port),
+    MIKA_SMTP_SECURITY: 'none', MIKA_SMTP_FROM: 'auth@example.test',
+  });
   delete env.MIKA_PUBLIC_ORIGIN;
   delete env.MIKA_PROXY_SECRET;
   return env;
@@ -307,6 +323,44 @@ async function startServer(appRoot) {
   throw new Error("控制面启动失败: " + lastLog);
 }
 
+async function startSMTPMock() {
+  const server = createServer(socket => {
+    socket.setEncoding('utf8');
+    let buffer = '', recipient = '', data = null;
+    socket.write('220 local SMTP\r\n');
+    socket.on('data', chunk => {
+      buffer += chunk;
+      while (buffer.includes('\r\n')) {
+        const end = buffer.indexOf('\r\n');
+        const line = buffer.slice(0, end); buffer = buffer.slice(end + 2);
+        if (data !== null) {
+          if (line === '.') {
+            const raw = data.join('\r\n');
+            // The plain-text alternative comes first, followed by the HTML version.
+            const boundary = raw.match(/Content-Type: multipart\/alternative; boundary="?([^";\r\n]+)"?/i)?.[1];
+            const plain = boundary ? raw.split('--' + boundary).find(part => /Content-Type: text\/plain;/i.test(part)) : raw;
+            const encoded = plain?.split('\r\n\r\n').slice(1).join('\r\n\r\n').trim();
+            const body = Buffer.from(encoded || '', 'base64').toString('utf8');
+            const code = body.match(/验证码是：(\d{6})/)?.[1];
+            if (code) smtpCodes.set(recipient, code);
+            data = null; socket.write('250 queued\r\n');
+          } else data.push(line.startsWith('..') ? line.slice(1) : line);
+          continue;
+        }
+        if (line.startsWith('EHLO ')) socket.write('250 localhost\r\n');
+        else if (line.startsWith('MAIL FROM:')) socket.write('250 accepted\r\n');
+        else if (line.startsWith('RCPT TO:')) { recipient = line.match(/<([^>]+)>/)?.[1] || ''; socket.write('250 accepted\r\n'); }
+        else if (line === 'DATA') { data = []; socket.write('354 send data\r\n'); }
+        else if (line === 'QUIT') socket.end('221 bye\r\n');
+        else socket.write('500 unsupported\r\n');
+      }
+    });
+    socket.on('error', () => {});
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  return server;
+}
+
 // ---------------------------------------------------------------------------
 // HTTP API 辅助
 // ---------------------------------------------------------------------------
@@ -332,13 +386,21 @@ function makeApi(base, cookie) {
 async function registerUser(base) {
   const email = `smoke-${Date.now()}-${Math.random().toString(16).slice(2, 8)}@example.test`;
   const password = "smoke-test-pass-123";
-  const res = await fetch(base + "/register", {
+  let res = await fetch(base + "/register", {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({ email, password }).toString(),
+    body: new URLSearchParams({ email, password, confirm_password: password }).toString(),
     redirect: "manual",
     signal: AbortSignal.timeout(20000),
   });
+  const challenge = res.headers.getSetCookie().map(value => value.split(';')[0]).find(value => value.startsWith('mika-email-challenge='));
+  const code = smtpCodes.get(email);
+  if (res.status === 303 && challenge && code) {
+    res = await fetch(base + '/verify-email', {
+      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: challenge },
+      body: new URLSearchParams({ code }).toString(), redirect: 'manual', signal: AbortSignal.timeout(20000),
+    });
+  }
   const setCookies = typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : [];
   const session = setCookies.map((value) => value.split(";")[0]).find((value) => value.startsWith("mika-session="));
   return { status: res.status, email, session: session ? session.slice("mika-session=".length) : "", raw: setCookies.join(" | ").slice(0, 300) };
@@ -815,6 +877,7 @@ async function main() {
     if (!app.ok) throw new Error("准备 app root 失败");
 
     // ---- 2. 启动控制面 ---------------------------------------------------
+    smtpMock = await startSMTPMock();
     await check("控制面启动（无需 Docker）", "core", async () => {
       server = await startServer(app.appRoot);
       base = server.base;
@@ -998,6 +1061,108 @@ async function main() {
       return { ok: result.path === "/login" && result.hasForm && result.hasRegister, evidence: JSON.stringify(result).slice(0, 400) };
     });
 
+    await check("注册密码要求、确认密码与移动端布局", "feature", async () => {
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false });
+      await page.navigate(base + '/register');
+      await page.screenshot('00-register-desktop');
+      const states = await page.evaluate(`(() => {
+        const password = document.getElementById('password');
+        const confirm = document.getElementById('confirm-password');
+        const form = password.form;
+        document.getElementById('email').value = 'browser-password@example.test';
+        const set = (field, value) => { field.value = value; field.dispatchEvent(new Event('input', { bubbles: true })); };
+        const rules = () => [...document.querySelectorAll('.auth-password-requirements li')].map(el => el.dataset.met === 'true');
+        const initial = rules();
+        set(password, 'abcdefgh');
+        const lettersOnly = rules();
+        set(password, '12345678');
+        const digitsOnly = rules();
+        set(password, 'abc123');
+        const short = rules();
+        set(password, '😀😀😀😀a1');
+        const unicodeShort = !password.validity.valid;
+        set(password, 'Browser123');
+        const strong = rules();
+        const missingBlocked = !form.checkValidity();
+        set(confirm, 'Different123');
+        confirm.dispatchEvent(new Event('blur'));
+        const mismatchBlocked = !form.checkValidity() && !document.getElementById('password-confirm-error').hidden;
+        form.requestSubmit();
+        const stayed = location.pathname === '/register';
+        set(confirm, 'Browser123');
+        const matching = form.checkValidity() && document.getElementById('password-confirm-error').hidden && !confirm.hasAttribute('aria-invalid');
+        set(password, 'Changed123');
+        const editRechecked = !form.checkValidity();
+        set(password, 'a1' + '密'.repeat(24));
+        set(confirm, password.value);
+        const byteLimit = !form.checkValidity();
+        set(password, ''); set(confirm, '');
+        return { initial, lettersOnly, digitsOnly, short, unicodeShort, strong, missingBlocked, mismatchBlocked, stayed, matching, editRechecked, byteLimit };
+      })()`);
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+      const mobileFits = await page.evaluate(`document.documentElement.scrollWidth <= innerWidth && document.querySelector('.auth-submit').getBoundingClientRect().bottom < innerHeight`);
+      await page.screenshot('00-register-mobile');
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
+      const expected = JSON.stringify([[false,false],[true,false],[true,false],[false,true],[true,true]]);
+      const actual = JSON.stringify([states.initial, states.lettersOnly, states.digitsOnly, states.short, states.strong]);
+      return { ok: expected === actual && ['unicodeShort', 'missingBlocked', 'mismatchBlocked', 'stayed', 'matching', 'editRechecked', 'byteLimit'].every(key => states[key]) && mobileFits,
+        evidence: JSON.stringify({ ...states, mobileFits }) };
+    });
+
+    await check("邮箱验证页面、倒计时和注册完成", "feature", async () => {
+      const email = `browser-${Date.now()}@example.test`;
+      const initial = await fetch(base + '/register', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ email, password: 'Browser123', confirm_password: 'Browser123' }).toString(), redirect: 'manual' });
+      const challenge = initial.headers.getSetCookie().map(value => value.split(';')[0]).find(value => value.startsWith('mika-email-challenge='));
+      if (!challenge || initial.headers.getSetCookie().some(value => value.startsWith('mika-session='))) return { ok: false, evidence: '注册跳过邮箱验证' };
+      await cdp.send('Network.setCookie', { name: 'mika-email-challenge', value: challenge.split('=')[1], url: base+'/', path: '/', httpOnly: true, secure: false, sameSite: 'Lax' });
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false });
+      await page.navigate(base + '/verify-email');
+      await page.waitFor('验证码倒计时', `document.querySelector('[data-retry-at]')?.disabled === true`);
+      await page.screenshot('00-email-verification-desktop');
+      const desktop = await page.evaluate(`(() => ({ title: document.querySelector('h1').textContent, width: document.querySelector('main').getBoundingClientRect().width,
+        resendInField: !!document.querySelector('.email-code-field .email-resend'), countdown: /\\d+s/.test(document.querySelector('.email-resend').textContent) }))()`);
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+      await page.screenshot('00-email-verification-mobile');
+      const fits = await page.evaluate(`document.documentElement.scrollWidth <= window.innerWidth && document.querySelector('.auth-submit').getBoundingClientRect().bottom < innerHeight`);
+      // Exercise the resend controller while the test server keeps captcha
+      // disabled; real purpose/IP/replay enforcement is covered in Go tests.
+      await page.evaluate(`(() => {
+        const form = document.getElementById('email-resend');
+        form.dataset.captchaEnabled = 'true';
+        document.querySelector('.email-resend').dataset.retryAt = '0';
+        document.getElementById('email-code').value = '123';
+        window.__emailCaptchaCalls = 0;
+        window.verifyCaptcha = ({action}) => {
+          window.__emailCaptchaAction = action;
+          window.__emailCaptchaCalls++;
+          return new Promise((resolve, reject) => { window.__cancelEmailCaptcha = () => reject(new Error('已取消安全验证，邮件尚未发送。')); });
+        };
+        form.requestSubmit(); form.requestSubmit();
+      })()`);
+      await sleep(1100);
+      const pending = await page.evaluate(`window.__emailCaptchaCalls === 1 && window.__emailCaptchaAction === 'email-send' && document.querySelector('.email-resend').disabled && location.pathname === '/verify-email'`);
+      await page.evaluate(`window.__cancelEmailCaptcha(); true`);
+      await page.waitFor('取消重发恢复按钮', `!document.querySelector('.email-resend').disabled && !document.getElementById('email-resend-error').hidden`);
+      const cancelled = await page.evaluate(`document.getElementById('email-captcha-token').value === '' && document.getElementById('email-code').value === '123' && document.getElementById('email-resend-error').textContent.includes('已取消')`);
+      await page.evaluate(`window.verifyCaptcha = undefined; document.getElementById('email-resend').requestSubmit(); true`);
+      await page.waitFor('验证码加载失败禁止重发', `document.getElementById('email-resend-error').textContent.includes('加载失败') && !document.querySelector('.email-resend').disabled`);
+      // Expire the cooldown only in this run's isolated SQLite database.
+      const { DatabaseSync } = await import('node:sqlite');
+      const emailDB = new DatabaseSync(path.join(app.appRoot, 'data', 'mika.sqlite'));
+      emailDB.exec('PRAGMA busy_timeout=5000; UPDATE email_send_limits SET resets_at = 0');
+      emailDB.close();
+      await page.evaluate(`window.verifyCaptcha = async ({action}) => { if (action !== 'email-send') throw new Error('wrong captcha purpose'); return 'a'.repeat(64); }; document.getElementById('email-resend').requestSubmit(); true`);
+      await page.waitFor('验证后重新发送邮件', `document.querySelector('.email-resend')?.disabled && /\\d+s/.test(document.querySelector('.email-resend').textContent) && document.querySelector('.email-resend').dataset.retryAt !== '0'`, 10000);
+      // Submit from the page so native validation, forms, and cookies are exercised.
+      await page.evaluate(`document.getElementById('email-code').value = ${JSON.stringify(smtpCodes.get(email))}; document.querySelector('.auth-submit').click(); true`);
+      await page.waitFor('邮箱验证后进入首页', `location.pathname === '/' && document.getElementById('app')?.getAttribute('aria-busy') === 'false'`, 15000);
+      await cdp.send('Network.clearBrowserCookies');
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
+      return { ok: desktop.title === '验证您的邮箱' && desktop.width === 420 && desktop.resendInField && desktop.countdown && fits && pending && cancelled,
+        evidence: JSON.stringify({ ...desktop, mobileFits: fits, resendCaptchaPurpose: pending, cancelledKeptDraft: cancelled, failedLoadBlocked: true, verifiedResend: true }) };
+    });
+
     // ---- 9b. 法务页面可滚动（回归：锁定视口不能裁掉长文） -----------------
     await check("法务页面可滚动（用户协议 + 隐私政策）", "core", async () => {
       const evidence = {};
@@ -1160,6 +1325,7 @@ async function main() {
     await check("帮助弹窗打开（? 或入口）且 Escape 关闭", "feature", async () => {
       let trigger = "none";
       const entry = await page.evaluate(`(() => {
+        document.getElementById('account-trigger').click();
         const hit = window.__smoke.visibleFind(/快捷键|帮助|shortcut|help/i);
         if (hit) { hit.click(); return { clicked: true, label: window.__smoke.label(hit).slice(0, 40) }; }
         return { clicked: false };
@@ -1203,6 +1369,373 @@ async function main() {
     await page.waitFor("首页渲染完成", `!!document.querySelector('#task-list')`, 8000);
     await sleep(400);
     await page.screenshot("02-home");
+
+    await check("头像设置入口、分类与关闭", "feature", async () => {
+      const result = await page.evaluate(`(async () => {
+        document.getElementById('account-trigger').click();
+        await openSettings();
+        const open = document.getElementById('settings-dialog').matches(':modal');
+        const menuClosed = !document.getElementById('account-menu').matches(':popover-open');
+        document.getElementById('settings-general-tab').focus();
+        window.__smoke.dispatchKey('ArrowDown');
+        const account = !document.getElementById('settings-account').hidden
+          && document.activeElement.id === 'settings-account-tab';
+        window.__smoke.dispatchKey('ArrowUp');
+        window.__smoke.dispatchKey('k', { ctrlKey: true });
+        return { open, menuClosed, account, searchClosed: !document.getElementById('task-search-dialog').open };
+      })()`);
+      await sleep(280);
+      await page.screenshot("08-settings-general");
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      await page.waitFor("Esc 关闭设置", `!document.getElementById('settings-dialog').open`);
+      return { ok: Object.values(result).every(Boolean), evidence: JSON.stringify(result) };
+    });
+
+    await check("用户名编辑弹窗、保存与刷新", "feature", async () => {
+      // Seed only the disposable test database to represent an older release.
+      const profile = await api('/api/me');
+      const { DatabaseSync } = await import('node:sqlite');
+      const legacyDB = new DatabaseSync(path.join(app.appRoot, 'data', 'mika.sqlite'));
+      legacyDB.prepare("UPDATE users SET username = ?, updated_at = '2000-01-01T00:00:00Z' WHERE id = ?").run('海棠 🌸', profile.data.id);
+      legacyDB.close();
+      await page.reload();
+      await page.waitFor("旧中文用户名展示", `document.getElementById('account-email').textContent === '海棠 🌸' && document.getElementById('app').getAttribute('aria-busy') === 'false'`);
+      const legacyValid = await page.evaluate(`(async () => {
+        document.getElementById('account-trigger').click();
+        await openSettings();
+        document.getElementById('settings-account-tab').click();
+        document.getElementById('settings-profile-edit').click();
+        document.getElementById('settings-username').dispatchEvent(new Event('input'));
+        const valid = document.getElementById('settings-username').getAttribute('aria-invalid') === 'false';
+        document.getElementById('settings-profile-form').requestSubmit();
+        return valid;
+      })()`);
+      await page.waitFor("旧用户名原样保存", `!document.getElementById('settings-profile-dialog').open && document.getElementById('settings-account-name').textContent === '海棠 🌸'`);
+      const checkDB = new DatabaseSync(path.join(app.appRoot, 'data', 'mika.sqlite'));
+      const legacyKept = legacyValid && checkDB.prepare('SELECT updated_at FROM users WHERE id = ?').get(profile.data.id).updated_at === '2000-01-01T00:00:00Z';
+      checkDB.close();
+      await page.evaluate(`document.getElementById('settings-dialog').close(); true`);
+      await page.waitFor("旧用户名设置关闭", `!document.getElementById('settings-dialog').open`);
+      const result = await page.evaluate(`(async () => {
+        document.getElementById('account-trigger').click();
+        await openSettings();
+        document.getElementById('settings-account-tab').click();
+        const initiallyClosed = !document.getElementById('settings-profile-dialog').open;
+        const oldName = document.getElementById('settings-account-name').textContent;
+        document.getElementById('settings-profile-edit').click();
+        const modal = document.getElementById('settings-profile-dialog').matches(':modal');
+        document.getElementById('settings-username').value = '取消的名字';
+        document.getElementById('settings-profile-cancel').click();
+        const cancelled = document.getElementById('settings-account-name').textContent === oldName;
+        document.getElementById('settings-profile-edit').click();
+        const reset = document.getElementById('settings-username').value === oldName;
+        document.getElementById('settings-username').value = 'a'.repeat(33);
+        document.getElementById('settings-profile-form').requestSubmit();
+        const invalid = document.getElementById('settings-profile-status').textContent.includes('1–32');
+        const compliance = ['新名字', 'Alice中文', '𠮷', '㍿', 'ＡＤＭＩＮ123', '𝒶𝒹𝓂𝒾𝓃', 'adm1n', 'mіkа', 'admin张三', '裸-聊123', '色1情', 'sh1t', '海' + String.fromCodePoint(0x200b) + '棠'].every(value => {
+          const input = document.getElementById('settings-username');
+          input.value = value;
+          input.dispatchEvent(new Event('input'));
+          const immediate = input.getAttribute('aria-invalid') === 'true' && !!document.getElementById('settings-profile-status').textContent;
+          document.getElementById('settings-profile-form').requestSubmit();
+          return immediate && document.getElementById('settings-profile-dialog').open && !input.disabled;
+        });
+        document.getElementById('settings-username').value = 'Alice 🌸';
+        document.getElementById('settings-username').dispatchEvent(new Event('input'));
+        const cleared = document.getElementById('settings-username').getAttribute('aria-invalid') === 'false' && !document.getElementById('settings-profile-status').textContent;
+        return { initiallyClosed, modal, cancelled, reset, invalid, compliance, cleared };
+      })()`);
+      await sleep(280);
+      await page.screenshot("09-settings-edit-name");
+      await page.evaluate(`document.getElementById('settings-profile-form').requestSubmit(); true`);
+      await page.waitFor("用户名保存", `!document.getElementById('settings-profile-dialog').open && document.getElementById('settings-account-name').textContent === 'Alice 🌸'`);
+      const synced = await page.evaluate(`['account-email', 'account-menu-name'].every(id => document.getElementById(id).textContent === 'Alice 🌸')`);
+      await sleep(220);
+      await page.screenshot("10-settings-account");
+      await page.reload();
+      await page.waitFor("刷新后用户名保留", `document.getElementById('account-email').textContent === 'Alice 🌸' && document.getElementById('app').getAttribute('aria-busy') === 'false'`);
+      return { ok: Object.values(result).every(Boolean) && legacyKept && synced, evidence: JSON.stringify({ ...result, legacyKept, synced, persisted: true }) };
+    });
+
+    await check("设置偏好持久化与发送快捷键", "feature", async () => {
+      await page.evaluate(`(async () => {
+        document.getElementById('account-trigger').click();
+        await openSettings();
+        document.getElementById('settings-enter').click();
+        document.getElementById('settings-examples').click();
+        document.getElementById('settings-back').click();
+        return true;
+      })()`);
+      await page.reload();
+      await page.waitFor("偏好刷新完成", `document.getElementById('app').getAttribute('aria-busy') === 'false'`);
+      const result = await page.evaluate(`(async () => {
+        const prompt = document.getElementById('prompt');
+        prompt.value = '';
+        function prevented(mods) {
+          const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...mods });
+          prompt.dispatchEvent(event);
+          return event.defaultPrevented;
+        }
+        const enterNewline = !prevented({});
+        const ctrlSend = prevented({ ctrlKey: true });
+        const metaSend = prevented({ metaKey: true });
+        const imeSafe = !prevented({ ctrlKey: true, isComposing: true });
+        const hidden = document.getElementById('home-examples').hidden;
+        document.getElementById('account-trigger').click();
+        await openSettings();
+        const persisted = !document.getElementById('settings-enter').checked && !document.getElementById('settings-examples').checked;
+        document.getElementById('settings-enter').click();
+        document.getElementById('settings-examples').click();
+        document.getElementById('settings-back').click();
+        return { enterNewline, ctrlSend, metaSend, imeSafe, hidden, persisted, restored: !document.getElementById('home-examples').hidden };
+      })()`);
+      return { ok: Object.values(result).every(Boolean), evidence: JSON.stringify(result) };
+    });
+
+    await check("移动端设置与编辑弹窗", "feature", async () => {
+      try {
+        await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+        await page.waitFor("移动端侧栏", `document.getElementById('sidebar').parentElement.id === 'sidebar-drawer'`);
+        const result = await page.evaluate(`(async () => {
+          document.getElementById('sidebar-toggle').click();
+          document.getElementById('account-trigger').click();
+          await openSettings();
+          const rect = document.getElementById('settings-dialog').getBoundingClientRect();
+          const fits = rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight;
+          const drawerClosed = !document.getElementById('sidebar-drawer').open;
+          document.getElementById('settings-account-tab').click();
+          document.getElementById('settings-profile-edit').click();
+          const editor = document.getElementById('settings-profile-dialog').getBoundingClientRect();
+          return { fits, drawerClosed, editorFits: editor.left >= 0 && editor.right <= innerWidth, editorOpen: document.getElementById('settings-profile-dialog').matches(':modal') };
+        })()`);
+        await sleep(280);
+        await page.screenshot("11-settings-mobile-edit");
+        await page.evaluate(`document.getElementById('settings-profile-cancel').click(); true`);
+        await sleep(220);
+        await page.screenshot("12-settings-mobile");
+        await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+        await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+        await page.waitFor("手机关闭设置后恢复焦点", `!document.getElementById('settings-dialog').open && document.activeElement.id === 'sidebar-toggle'`);
+        return { ok: Object.values(result).every(Boolean), evidence: JSON.stringify(result) };
+      } finally {
+        await page.evaluate(`document.getElementById('settings-profile-dialog').close(); document.getElementById('settings-dialog').close(); true`);
+        await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
+      }
+    });
+
+    await check("设置弹窗进出场动画与减少动态效果", "feature", async () => {
+      const results = await page.evaluate(`(async () => {
+        const results = [];
+        for (const id of ['settings-dialog', 'settings-profile-dialog', 'settings-password-dialog', 'password-security-dialog', 'logout-dialog']) {
+          const dialog = document.getElementById(id);
+          // Commit the closed style before each entry and allow two frames for
+          // native dialog transitions to start.
+          await new Promise(resolve => setTimeout(resolve, 280));
+          dialog.showModal();
+          await new Promise(requestAnimationFrame);
+          await new Promise(requestAnimationFrame);
+          const entry = dialog.getAnimations().some(animation => animation.playState === 'running');
+          await new Promise(resolve => setTimeout(resolve, 280));
+          dialog.close();
+          await new Promise(requestAnimationFrame);
+          await new Promise(requestAnimationFrame);
+          const exit = dialog.getAnimations().some(animation => animation.playState === 'running')
+            && dialog.getClientRects().length > 0 && !dialog.open;
+          await new Promise(resolve => setTimeout(resolve, 220));
+          results.push({ id, entry, exit, removed: dialog.getClientRects().length === 0 });
+        }
+        return results;
+      })()`);
+      await cdp.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+      let reduced;
+      try {
+        reduced = await page.evaluate(`(() => {
+          const dialog = document.getElementById('settings-dialog');
+          dialog.showModal();
+          const duration = getComputedStyle(dialog).transitionDuration;
+          dialog.close();
+          return duration === '0s';
+        })()`);
+      } finally {
+        await cdp.send("Emulation.setEmulatedMedia", { features: [] });
+      }
+      return { ok: results.every(result => result.entry && result.exit && result.removed) && reduced, evidence: JSON.stringify({ results, reduced }) };
+    });
+
+    await check("修改密码校验、保存与重新登录", "feature", async () => {
+      await page.evaluate(`(async () => {
+        document.getElementById('account-trigger').click();
+        await openSettings();
+        document.getElementById('settings-account-tab').click();
+        document.getElementById('settings-password-edit').click();
+        return true;
+      })()`);
+      const client = await page.evaluate(`(() => {
+        const current = document.getElementById('settings-password-current');
+        const next = document.getElementById('settings-password-new');
+        const confirm = document.getElementById('settings-password-confirm');
+        const form = document.getElementById('settings-password-form');
+        const status = document.getElementById('settings-password-status');
+        current.value = 'smoke-test-pass-123';
+        next.value = confirm.value = '12345678';
+        form.requestSubmit();
+        const digitsOnly = status.textContent.includes('英文字母和数字');
+        next.value = confirm.value = 'abcdefgh';
+        form.requestSubmit();
+        const lettersOnly = status.textContent.includes('英文字母和数字');
+        next.value = confirm.value = 'abc123';
+        form.requestSubmit();
+        const short = status.textContent.includes('至少 8');
+        next.value = 'Changed-pass-456';
+        confirm.value = 'Different-pass-789';
+        form.requestSubmit();
+        const mismatch = status.textContent.includes('不一致');
+        current.value = 'wrong-password';
+        confirm.value = next.value;
+        form.requestSubmit();
+        return { digitsOnly, lettersOnly, short, mismatch };
+      })()`);
+      await page.waitFor("原密码错误提示", `document.getElementById('settings-password-status').textContent.includes('原密码不正确') && !document.getElementById('settings-password-save').disabled`);
+      // This test deliberately sends one wrong current password. Its handled
+      // 400 response is expected; retain all other browser network errors.
+      const expectedError = cdpState.logErrors.findIndex(entry => entry.source === 'network'
+        && entry.url === base + '/api/me/password' && entry.text.includes('400 (Bad Request)'));
+      if (expectedError >= 0) cdpState.logErrors.splice(expectedError, 1);
+      const kept = await page.evaluate(`document.getElementById('settings-password-dialog').open`);
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+      await sleep(300);
+      const mobile = await page.evaluate(`(() => {
+        const dialog = document.getElementById('settings-password-dialog');
+        const rect = dialog.getBoundingClientRect();
+        return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight;
+      })()`);
+      await page.screenshot("13-settings-password-mobile");
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
+      await page.evaluate(`(() => {
+        document.getElementById('settings-password-current').value = 'smoke-test-pass-123';
+        document.getElementById('settings-password-current').dispatchEvent(new Event('input', { bubbles: true }));
+        return true;
+      })()`);
+      await sleep(280);
+      await page.screenshot("14-settings-password");
+      await page.evaluate(`document.getElementById('settings-password-form').requestSubmit(); true`);
+      await page.waitFor("密码保存成功", `!document.getElementById('settings-password-dialog').open && document.getElementById('settings-account-status').textContent.includes('密码已修改')`);
+      const cleared = await page.evaluate(`['current', 'new', 'confirm'].every(key => document.getElementById('settings-password-' + key).value === '')`);
+      // The current browser stays authenticated after a password change.
+      await page.reload();
+      await page.waitFor("修改密码后仍然登录", `document.getElementById('app').getAttribute('aria-busy') === 'false' && document.getElementById('account-email').textContent === 'Alice 🌸'`);
+      const profile = await api('/api/me');
+      const statuses = [];
+      for (const password of ['smoke-test-pass-123', 'Changed-pass-456']) {
+        const login = await fetch(base + '/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ email: profile.data.email, password }).toString(),
+          redirect: 'manual',
+        });
+        statuses.push(login.status);
+        // Remove the extra test session without affecting the browser session.
+        const cookie = login.headers.getSetCookie().map(value => value.split(';')[0]).find(value => value.startsWith('mika-session='));
+        if (cookie) await fetch(base + '/logout', { method: 'POST', headers: { Cookie: cookie }, redirect: 'manual' });
+      }
+      await page.evaluate(`(async () => {
+        document.getElementById('account-trigger').click();
+        await openSettings();
+        document.getElementById('settings-account-tab').click();
+        document.getElementById('settings-password-edit').click();
+        document.getElementById('settings-password-current').value = 'Changed-pass-456';
+        document.getElementById('settings-password-cancel').click();
+        document.getElementById('settings-dialog').close();
+        return true;
+      })()`);
+      const cancelled = await page.waitFor("取消后清除密码", `document.getElementById('settings-password-current').value === ''`);
+      await sleep(240);
+      return { ok: Object.values(client).every(Boolean) && kept && mobile && cleared && cancelled && statuses[0] === 401 && statuses[1] === 303,
+        evidence: JSON.stringify({ ...client, wrongCurrentHandled: kept, mobile, cleared, cancelled, oldLogin: statuses[0], newLogin: statuses[1] }) };
+    });
+
+    await check("旧密码登录安全提醒、跳过与前往修改", "feature", async () => {
+      // Seed a legacy credential only inside this run's isolated database.
+      const { DatabaseSync } = await import('node:sqlite');
+      const legacy = await registerUser(base);
+      const legacyDB = new DatabaseSync(path.join(app.appRoot, 'data', 'mika.sqlite'));
+      legacyDB.exec('PRAGMA busy_timeout=5000');
+      legacyDB.prepare('UPDATE users SET password_hash = ? WHERE email = ?')
+        .run('$2a$10$sVw1EGtGb4b4iU8EDA.Hg.PD1dSx56zCSeCUYRHlCNGH9fUg4Lw82', legacy.email);
+      legacyDB.close();
+      async function loginLegacy(password) {
+        const response = await fetch(base + '/login', {
+          method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ email: legacy.email, password }).toString(), redirect: 'manual',
+        });
+        const cookie = response.headers.getSetCookie().map(value => value.split(';')[0])
+          .find(value => value.startsWith('mika-session='));
+        if (response.status !== 303 || !cookie) throw new Error('旧账号登录失败');
+        await cdp.send('Network.setCookie', { name: 'mika-session', value: cookie.slice('mika-session='.length), url: base + '/', path: '/', httpOnly: true, secure: false, sameSite: 'Lax' });
+        await page.navigate(base + '/');
+      }
+      try {
+        await loginLegacy('legacy-password');
+        await page.waitFor('首页安全提醒', `document.getElementById('password-security-dialog').matches(':modal') && document.getElementById('app').getAttribute('aria-busy') === 'false'`);
+        await sleep(280);
+        await page.screenshot('15-password-security-reminder');
+        // Real pointer and keyboard events exercise native dialog dismissal.
+        for (const type of ['mousePressed', 'mouseReleased']) {
+          await cdp.send('Input.dispatchMouseEvent', { type, x: 12, y: 12, button: 'left', clickCount: 1 });
+        }
+        const backdropBlocked = await page.evaluate(`document.getElementById('password-security-dialog').open`);
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+        const escapeBlocked = await page.evaluate(`document.getElementById('password-security-dialog').open`);
+        await page.evaluate(`document.getElementById('password-security-skip').click(); true`);
+        await page.waitFor('显式跳过提醒', `!document.getElementById('password-security-dialog').open`);
+        await page.reload();
+        await page.waitFor('跳过后刷新首页', `document.getElementById('app').getAttribute('aria-busy') === 'false'`);
+        const refreshed = await page.evaluate(`document.getElementById('password-security-dialog').open`);
+        await page.evaluate(`document.getElementById('password-security-skip').click(); true`);
+        await page.waitFor('跳过当前弹窗', `!document.getElementById('password-security-dialog').open`);
+        await page.evaluate(`document.getElementById('new-task').click(); true`);
+        await page.waitFor('重新进入首页再次提醒', `document.getElementById('password-security-dialog').open`);
+        const reentered = true;
+        await page.evaluate(`document.getElementById('password-security-change').click(); true`);
+        await page.waitFor('首次加载修改密码表单', `document.getElementById('settings-password-dialog')?.open`);
+        await page.evaluate(`document.getElementById('settings-password-cancel').click(); true`);
+        await page.waitFor('取消修改密码', `!document.getElementById('settings-password-dialog').open`);
+        await page.evaluate(`document.getElementById('settings-back').click(); true`);
+        await page.waitFor('设置返回首页再次提醒', `document.getElementById('password-security-dialog').open`);
+        const settingsReturn = true;
+        await loginLegacy('legacy-password');
+        await page.waitFor('再次登录仍提醒', `document.getElementById('password-security-dialog').open`);
+        await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+        await sleep(280);
+        const mobile = await page.evaluate(`(() => { const r = document.getElementById('password-security-dialog').getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight; })()`);
+        await page.screenshot('16-password-security-mobile');
+        await page.evaluate(`document.getElementById('password-security-change').click(); true`);
+        const destination = await page.waitFor('设置密码表单加载', `document.getElementById('settings-password-dialog')?.matches(':modal') && !document.getElementById('settings-account').hidden && !document.getElementById('password-security-dialog').open`);
+        await page.evaluate(`(() => {
+          document.getElementById('settings-password-current').value = 'legacy-password';
+          document.getElementById('settings-password-new').value = 'Upgrade123';
+          document.getElementById('settings-password-confirm').value = 'Upgrade123';
+          document.getElementById('settings-password-form').requestSubmit();
+          return true;
+        })()`);
+        await page.waitFor('旧密码升级成功', `!document.getElementById('settings-password-dialog').open && document.getElementById('settings-account-status').textContent.includes('密码已修改')`);
+        await page.reload();
+        await page.waitFor('升级后刷新首页', `document.getElementById('app').getAttribute('aria-busy') === 'false'`);
+        const upgraded = await page.evaluate(`!document.getElementById('password-security-dialog').open`);
+        await loginLegacy('Upgrade123');
+        await page.waitFor('新密码登录首页', `document.getElementById('app').getAttribute('aria-busy') === 'false'`);
+        const strongLogin = await page.evaluate(`!document.getElementById('password-security-dialog').open`);
+        const result = { backdropBlocked, escapeBlocked, refreshed, reentered, settingsReturn, mobile, destination, upgraded, strongLogin };
+        return { ok: Object.values(result).every(Boolean), evidence: JSON.stringify(result) };
+      } finally {
+        await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
+        await cdp.send('Network.setCookie', { name: 'mika-session', value: sessionCookie, url: base + '/', path: '/', httpOnly: true, secure: false, sameSite: 'Lax' });
+        await page.navigate(base + '/');
+        await page.waitFor('恢复原测试账号', `document.getElementById('app').getAttribute('aria-busy') === 'false'`);
+      }
+    });
 
     // ---- 16. 打开任务页 --------------------------------------------------
     await check("点击任务项打开任务页", "core", async () => {
@@ -1482,6 +2015,7 @@ async function main() {
       }
     }
     if (server && server.child) killTree(server.child, "控制面");
+    if (smtpMock) smtpMock.close();
     await sleep(600);
     if (browser && browser.profile) {
       for (let attempt = 0; attempt < 4; attempt++) {

@@ -149,8 +149,9 @@ func authClientIP(r *http.Request) string {
 
 func (s *Server) captchaRoutes(mux *http.ServeMux) {
 	for _, route := range []string{
-		"GET /captcha/v1/pow", "POST /captcha/v1/verify",
+		"GET /captcha/v1/pow", "POST /captcha/v1/pow", "POST /captcha/v1/verify",
 		"POST /captcha/v1/challenge", "POST /captcha/v1/cancel",
+		"POST /captcha/v1/compat",
 		"GET /captcha/assets/captcha.js", "GET /captcha/assets/captcha.esm.js",
 		"GET /captcha/assets/captcha.css", "GET /captcha/assets/pow-worker.js",
 	} {
@@ -184,9 +185,13 @@ func (s *Server) proxyCaptcha(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// protectBrowser has already validated Host, Origin and Fetch Metadata.
-	// Forward only these two headers; never forward cookies or credentials.
+	// Forward only the browser context used by risk assessment and the trusted IP.
+	// Cookies, credentials and client-supplied forwarding headers stay private.
 	upstream.Header.Set("Content-Type", r.Header.Get("Content-Type"))
 	upstream.Header.Set("X-Forwarded-For", authClientIP(r))
+	for _, name := range []string{"User-Agent", "Accept", "Accept-Language", "Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest", "Sec-CH-UA-Mobile"} {
+		upstream.Header[name] = r.Header.Values(name)
+	}
 	response, err := s.captcha.client.Do(upstream)
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "安全验证暂时不可用，请稍后重试"})

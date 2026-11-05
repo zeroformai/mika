@@ -1,4 +1,54 @@
 (async () => {
+  const confirmation = document.querySelector('#confirm-password');
+  let validateRegistration = () => true;
+  if (confirmation) {
+    const password = document.querySelector('#password');
+    const form = confirmation.form;
+    const mismatch = document.querySelector('#password-confirm-error');
+    const lengthRule = document.querySelector('#password-length');
+    const compositionRule = document.querySelector('#password-composition');
+    let confirmationTouched = false;
+    const markRule = (rule, met) => {
+      const state = String(met);
+      if (rule.dataset.met === state) return;
+      rule.dataset.met = state;
+      rule.querySelector('span').textContent = met ? '已满足：' : '未满足：';
+    };
+    const update = () => {
+      const longEnough = Array.from(password.value).length >= 8;
+      const hasLettersAndDigits = /[a-zA-Z]/.test(password.value) && /[0-9]/.test(password.value);
+      markRule(lengthRule, longEnough);
+      markRule(compositionRule, hasLettersAndDigits);
+      password.setCustomValidity(!password.value ? '' : !longEnough ? '密码至少要 8 位' :
+        !hasLettersAndDigits ? '密码需同时包含英文字母和数字' :
+        new TextEncoder().encode(password.value).length > 72 ? '密码太长' : '');
+      const different = confirmation.value !== '' && confirmation.value !== password.value;
+      confirmation.setCustomValidity(different ? '两次输入的密码不一致' : '');
+      const showMismatch = confirmationTouched && different;
+      mismatch.hidden = !showMismatch;
+      if (showMismatch) confirmation.setAttribute('aria-invalid', 'true');
+      else confirmation.removeAttribute('aria-invalid');
+    };
+    validateRegistration = () => {
+      confirmationTouched = true;
+      update();
+      return form.reportValidity();
+    };
+    for (const field of [password, confirmation]) {
+      field.addEventListener('input', update);
+      field.addEventListener('change', update);
+    }
+    confirmation.addEventListener('blur', () => { confirmationTouched = true; update(); });
+    form.addEventListener('invalid', () => { confirmationTouched = true; update(); }, true);
+    form.addEventListener('submit', event => {
+      if (!validateRegistration()) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    }, true);
+    window.addEventListener('pageshow', update);
+    update();
+  }
   const container = document.querySelector('#auth-captcha');
   if (!container) return;
   const form = container.closest('form');
@@ -60,6 +110,7 @@
     try {
       const token = await captcha.verify();
       if (!token) return;
+      if (!validateRegistration()) return;
       tokenInput.value = token;
       HTMLFormElement.prototype.submit.call(form);
     } catch (failure) {

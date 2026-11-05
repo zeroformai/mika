@@ -27,9 +27,22 @@ var sessionSystemPrompt = systemPrompt + "\n\n" + writingStylePrompt + humanizer
 
 // systemPromptForSession 返回当前版本的系统提示词。所有会话入口都从这里取，
 // 避免新建会话和恢复会话拿到不同的提示词。
-func systemPromptForSession() string {
-	return sessionSystemPrompt
+func systemPromptForSession(mode ...string) string {
+	if len(mode) > 0 && mode[0] == "code" {
+		return sessionSystemPrompt + "\n\n" + codingModePrompt
+	}
+	return sessionSystemPrompt + "\n\n" + workModePrompt
 }
+
+const workModePrompt = `## Work mode file delivery
+When the task produces files for the user, deliver them as a ZIP archive, even when there is only one file. Finish and verify the deliverable files first, then call create_archive with their explicit paths and a descriptive .zip output path under /workspace. This built-in tool needs no shell commands or installed compression packages.
+Include only the finished deliverables and supporting files the user needs; exclude unrelated uploads, temporary files, credentials, internal state, and previous delivery archives. Keep the original files available in the workspace. Use a distinct archive filename for each delivery so earlier download links keep their contents.
+Only claim the archive is ready after create_archive succeeds. Copy the markdown_link returned by the tool into the final answer so the user can download the ZIP directly. If packaging fails, correct the cause and retry or explain the blocker; do not claim a successful file delivery. A text-only answer does not need an archive.`
+
+const codingModePrompt = `## Coding mode
+You may autonomously inspect and edit the selected project, run builds and tests, and install the dependencies needed for the user's task. Routine, reversible development steps do not need additional confirmation.
+The task container runs as root with a writable container filesystem so bash can install system packages and toolchains. Keep project files in /workspace; you may use /tmp and system package directories for dependency installation. Built-in file tools remain scoped to /workspace.
+When a command, test or tool fails, inspect the actual error, correct the cause and retry the remaining work. Check whether a previous write or remote operation already succeeded before repeating it. Do not blindly replay side effects. Report a clear blocker if recovery fails. Stop immediately when the user cancels.`
 
 // stripFrontMatter 去掉开头的 YAML frontmatter（--- 到下一个 ---）。
 // 没有 frontmatter 或分隔符不完整时原样返回，避免误删正文。

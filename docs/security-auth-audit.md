@@ -44,8 +44,8 @@ Go 1.27.0 的初始扫描报告 13 项可达标准库漏洞。升级工具链及
 
 修复后的控制面已编译到 `build/mika.exe`。停止现有控制面后，可以在项目目录用 `Copy-Item -LiteralPath build/mika.exe -Destination mika.exe -Force` 替换旧程序，再按原启动方式启动。构建镜像仍使用 `docker build -t mika-agent:local -f Dockerfile.agent .`。
 
-邮箱在当前本机账号体系中是账号标识，没有邮件所有权验证。旧账号不能靠输入相同邮箱自动迁移；需要可信的本机管理流程。未引入邮件验证码、找回密码或第三方登录。
+2026-11-01 补充：已加入注册邮箱验证码和旧账号登录后的强制邮箱验证。原有账号默认未验证，密码校验成功后进入 `/verify-email`，验证前首页和账号/任务 API 均拒绝访问，已有会话也受数据库验证状态约束。密码为空的历史身份仍不能通过公开注册绑定密码。验证码绑定浏览器与用途，旧账号还绑定登录会话；6 位数字、10 分钟有效、单码最多尝试 5 次，数据库仅保存验证码摘要，注册密码仅保存 bcrypt 摘要。验证和创建账号/更新验证状态在同一事务中提交，验证码不能并发重用。旧账号验证成功后保留任务和当前会话，撤销其他未验证会话。尚未提供密码找回或第三方登录。
 
-限速适用于单控制面进程，重启会清空；多实例或公网部署需要共享限速及可信的代理边界。HTTPS 代理须保留 Host，并限制后端端口只允许可信代理连接。
+登录/密码校验限速适用于单控制面进程，重启会清空。邮件发送限额保存在 SQLite：同邮箱 60 秒一次、每小时 5 次，同连接来源 IP 每小时 20 次，重启保留，发送失败也计数；过期记录在后续发信时清理。邮箱验证码校验复用账号/IP 校验限速。多实例或公网部署需要共享限速及可信的代理边界。HTTPS 代理须保留 Host，并限制后端端口只允许可信代理连接。
 
 参考：[Go 跨站请求保护实现](https://go.dev/src/net/http/csrf.go)、[OWASP 认证检查](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html)、[OWASP 会话管理检查](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)、[Go 1.27 安全补丁记录](https://go.dev/doc/devel/release)、[证书修复 GO-2026-6809](https://pkg.go.dev/vuln/GO-2026-6809)。

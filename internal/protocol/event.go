@@ -16,6 +16,7 @@ const (
 	TypeError        = "error"
 	TypeContext      = "context"
 	TypeMCP          = "mcp"
+	TypeRetry        = "retry"
 	TypeDone         = "done"
 	TypeQueue        = "queue"
 	OutputLimitBytes = 32 * 1024
@@ -23,10 +24,11 @@ const (
 
 // QueuedMessage waits for a new turn, or for a tool boundary when Steering is set.
 type QueuedMessage struct {
-	ID       string `json:"id"`
-	Content  string `json:"content"`
-	Model    string `json:"model,omitempty"`
-	Steering bool   `json:"steering,omitempty"`
+	ID         string `json:"id"`
+	Content    string `json:"content"`
+	Model      string `json:"model,omitempty"`
+	Repository string `json:"repository,omitempty"`
+	Steering   bool   `json:"steering,omitempty"`
 }
 
 // Event is one agent lifecycle record shared by the container and the host.

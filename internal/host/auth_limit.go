@@ -19,8 +19,8 @@ type authWindow struct {
 	expires time.Time
 }
 
-// Limits are shared by login and registration. Do not trust forwarded client
-// addresses: clients can supply those headers unless a proxy strips them.
+// Limits are shared by login, registration, and password changes. Do not trust
+// forwarded client addresses: clients can supply them unless a proxy strips them.
 type authLimiter struct {
 	mu      sync.Mutex
 	windows map[string]authWindow

@@ -28,6 +28,7 @@ const defaultTurnTimeout = 2 * time.Hour
 // Config is the container-side agent configuration.
 type Config struct {
 	MCP                  mcpclient.Config
+	Mode                 string
 	Workspace            string
 	LLMBase              string
 	LLMToken             string
@@ -52,7 +53,8 @@ type Agent struct {
 	turnMu            sync.Mutex
 	turnCancel        context.CancelFunc
 	queue             []protocol.QueuedMessage
-	turnModel         string // accessed only by the turn goroutine
+	turnModel         string            // accessed only by the turn goroutine
+	toolRecovery      toolRecoveryState // accessed only by the turn goroutine
 	convo             []oaiMessage
 	modelContext      protocol.ModelContext
 	modelContextUntil time.Time
@@ -183,8 +185,9 @@ func (a *Agent) cancelTurn() bool {
 
 func (a *Agent) handleMessage(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Content string `json:"content"`
-		Model   string `json:"model"`
+		Content    string `json:"content"`
+		Model      string `json:"model"`
+		Repository string `json:"repository"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
@@ -195,7 +198,7 @@ func (a *Agent) handleMessage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "content is empty"})
 		return
 	}
-	a.enqueue(content, body.Model)
+	a.enqueue(content, body.Model, body.Repository)
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "accepted"})
 }
 
@@ -266,32 +269,32 @@ func (a *Agent) emit(event protocol.Event) {
 }
 
 // newSessionConversation 用当前系统提示词开始一个新会话。
-func newSessionConversation() []oaiMessage {
-	return []oaiMessage{{Role: "system", Content: strPtr(systemPromptForSession())}}
+func newSessionConversation(mode ...string) []oaiMessage {
+	return []oaiMessage{{Role: "system", Content: strPtr(systemPromptForSession(mode...))}}
 }
 
 func (a *Agent) loadConversation(path string) error {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		a.convo = newSessionConversation()
+		a.convo = newSessionConversation(a.cfg.Mode)
 		return a.saveConversation(path)
 	}
 	if err != nil {
 		return err
 	}
 	if len(bytesTrim(data)) == 0 {
-		a.convo = newSessionConversation()
+		a.convo = newSessionConversation(a.cfg.Mode)
 		return a.saveConversation(path)
 	}
 	if err := json.Unmarshal(data, &a.convo); err != nil {
 		return err
 	}
 	if len(a.convo) == 0 || a.convo[0].Role != "system" {
-		a.convo = append(newSessionConversation(), a.convo...)
-	} else if a.convo[0].Content == nil || *a.convo[0].Content != systemPromptForSession() {
+		a.convo = append(newSessionConversation(a.cfg.Mode), a.convo...)
+	} else if a.convo[0].Content == nil || *a.convo[0].Content != systemPromptForSession(a.cfg.Mode) {
 		// 恢复的任务也要拿到当前系统提示词（含内置的 humanizer-zh 写作规则），
 		// 旧版本保存的会话在这里升级提示词。
-		a.convo[0].Content = strPtr(systemPromptForSession())
+		a.convo[0].Content = strPtr(systemPromptForSession(a.cfg.Mode))
 	}
 	return nil
 }

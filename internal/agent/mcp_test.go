@@ -57,7 +57,8 @@ func TestTurnDiscoversAndExecutesMCPTools(t *testing.T) {
 				}
 			}
 		}
-		if alias == "" || len(request.Tools) != len(toolSchemas)+1 {
+		// Work mode adds create_archive alongside the discovered MCP tool.
+		if alias == "" || len(request.Tools) != len(toolSchemas)+2 {
 			t.Error("MCP or built-in tools missing")
 		}
 		var msg oaiMessage
@@ -65,7 +66,18 @@ func TestTurnDiscoversAndExecutesMCPTools(t *testing.T) {
 			msg = oaiMessage{Role: "assistant", ToolCalls: []toolCall{{ID: "mcp-call", Type: "function", Function: functionCall{Name: alias, Arguments: `{"text":"MCP hello"}`}}}}
 		} else {
 			last := request.Messages[len(request.Messages)-1]
-			if last.Role != "tool" || last.ToolCallID != "mcp-call" || last.Content == nil || !strings.Contains(*last.Content, "MCP hello") {
+			var hasOutput bool
+			if last.Content != nil {
+				hasOutput = strings.Contains(*last.Content, "MCP hello")
+				if strings.Contains(*last.Content, "Identical to the earlier tool result mcp-call") {
+					for _, earlier := range request.Messages[:len(request.Messages)-1] {
+						if earlier.Role == "tool" && earlier.ToolCallID == "mcp-call" && earlier.Content != nil && strings.Contains(*earlier.Content, "MCP hello") {
+							hasOutput = true
+						}
+					}
+				}
+			}
+			if last.Role != "tool" || last.ToolCallID != "mcp-call" || !hasOutput {
 				t.Errorf("tool result not forwarded: %#v", last)
 			}
 			msg = oaiMessage{Role: "assistant", Content: strPtr("MCP finished")}

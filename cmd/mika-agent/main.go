@@ -18,6 +18,7 @@ func main() {
 	}
 	cfg := agent.Config{
 		MCP:                  mcpConfig,
+		Mode:                 getenv("MIKA_TASK_MODE", "work"),
 		Workspace:            getenv("MIKA_WORKSPACE", "/workspace"),
 		LLMBase:              strings.TrimRight(os.Getenv("MIKA_LLM_BASE"), "/"),
 		LLMToken:             os.Getenv("MIKA_LLM_TOKEN"),

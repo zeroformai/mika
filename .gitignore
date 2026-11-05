@@ -4,3 +4,5 @@ mcp.json
 *.exe
 build/
 .cursor/
+desktop/**/bin/
+desktop/**/obj/

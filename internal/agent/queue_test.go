@@ -84,7 +84,7 @@ func TestQueuedMessagesAndToolBoundarySteering(t *testing.T) {
 				t.Fatal("tool never started")
 			}
 			for _, content := range []string{"queued-one", "queued-two", "delete-me"} {
-				if w := queueRequest(t, a, "POST", "/message", `{"content":"`+content+`","model":"queued-model"}`); w.Code != 202 {
+				if w := queueRequest(t, a, "POST", "/message", `{"content":"`+content+`","model":"queued-model","repository":"alice/queued"}`); w.Code != 202 {
 					t.Fatal(w.Body.String())
 				}
 			}
@@ -137,6 +137,23 @@ func TestQueuedMessagesAndToolBoundarySteering(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			second := requests[1]
+			if strings.Contains(*second[0].Content, "https://github.com/alice/queued") != steer {
+				t.Fatalf("repository context changed outside its queued turn: %+v", second[0])
+			}
+			for _, event := range a.log.After(0) {
+				if event.Type != protocol.TypeQueue {
+					continue
+				}
+				var queued []protocol.QueuedMessage
+				if err := json.Unmarshal([]byte(event.Text), &queued); err != nil {
+					t.Fatal(err)
+				}
+				for _, message := range queued {
+					if strings.Contains(message.Content, "GitHub") {
+						t.Fatalf("system instructions leaked into queue content: %s", message.Content)
+					}
+				}
+			}
 			if steer {
 				// Both tool results precede the injected user instruction, as required by Chat Completions.
 				if second[len(second)-1].Role != "user" || *second[len(second)-1].Content != "queued-one" || second[len(second)-2].ToolCallID != "write" || second[len(second)-3].ToolCallID != "search" {
@@ -156,6 +173,14 @@ func TestQueuedMessagesAndToolBoundarySteering(t *testing.T) {
 
 func TestQueueRestoresPendingMessages(t *testing.T) {
 	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []oaiMessage `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		} else if len(body.Messages) < 2 || body.Messages[0].Role != "system" || !strings.Contains(*body.Messages[0].Content, "https://github.com/alice/restored") || *body.Messages[len(body.Messages)-1].Content != "survives restart" {
+			t.Errorf("restored repository context missing or mixed into user text: %+v", body.Messages)
+		}
 		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"restored"}}]}`))
 	}))
 	defer llm.Close()
@@ -164,7 +189,7 @@ func TestQueueRestoresPendingMessages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	log.Append(protocol.Event{Type: protocol.TypeQueue, Text: `[{"id":"saved","content":"survives restart"}]`})
+	log.Append(protocol.Event{Type: protocol.TypeQueue, Text: `[{"id":"saved","content":"survives restart","repository":"alice/restored"}]`})
 	a, err := New(Config{Workspace: root, LLMBase: llm.URL, LLMToken: "secret", ContextTokens: 32000})
 	if err != nil {
 		t.Fatal(err)

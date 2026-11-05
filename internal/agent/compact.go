@@ -97,7 +97,7 @@ func isSummary(msg oaiMessage) bool {
 func latestUser(messages []oaiMessage) int {
 	for i := len(messages) - 1; i > 0; i-- {
 		msg := messages[i]
-		if msg.Role == "user" && msg.Content != nil && *msg.Content != continuePrompt && *msg.Content != retryPrompt {
+		if msg.Role == "user" && msg.Content != nil && *msg.Content != continuePrompt && *msg.Content != retryPrompt && *msg.Content != toolRecoveryPrompt {
 			return i
 		}
 	}
@@ -118,6 +118,34 @@ func (a *Agent) compactContext(ctx context.Context, force bool) (changed bool, e
 	if err != nil {
 		return false, err
 	}
+	return a.compactMessages(ctx, force, limit, messages)
+}
+
+// The threshold check and model request must use the same projection. Rebuilding
+// it re-reads archive paths and processes the entire raw tool history again.
+func (a *Agent) prepareCompletionMessages(ctx context.Context, force bool) ([]oaiMessage, bool, error) {
+	limit, err := a.contextWindow(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	messages, err := a.contextMessages()
+	if err != nil {
+		return nil, false, err
+	}
+	if limit < 0 {
+		return messages, false, nil
+	}
+	changed, err := a.compactMessages(ctx, force, limit, messages)
+	if err != nil {
+		return nil, false, err
+	}
+	if changed {
+		messages, err = a.contextMessages()
+	}
+	return messages, changed, err
+}
+
+func (a *Agent) compactMessages(ctx context.Context, force bool, limit int, messages []oaiMessage) (changed bool, err error) {
 	before := estimateRequestWithTools(messages, a.availableTools())
 	if len(messages) < 3 || (!force && before < limit*4/5) {
 		return false, nil

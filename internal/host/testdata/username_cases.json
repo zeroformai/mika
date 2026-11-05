@@ -1,0 +1,670 @@
+[
+  {
+    "input": "",
+    "problem": "length"
+  },
+  {
+    "input": "   ",
+    "problem": "length"
+  },
+  {
+    "input": "\t海棠",
+    "problem": "invisible"
+  },
+  {
+    "input": "海棠\n",
+    "problem": "invisible"
+  },
+  {
+    "input": "a\u0000b",
+    "problem": "invisible"
+  },
+  {
+    "input": "ab",
+    "problem": "invisible"
+  },
+  {
+    "input": "海​棠",
+    "problem": "invisible"
+  },
+  {
+    "input": "a‍b",
+    "problem": "invisible"
+  },
+  {
+    "input": "a‮b",
+    "problem": "invisible"
+  },
+  {
+    "input": "﻿海棠",
+    "problem": "invisible"
+  },
+  {
+    "input": "⠀",
+    "problem": "invisible"
+  },
+  {
+    "input": "ㅤ",
+    "problem": "invisible"
+  },
+  {
+    "input": "a b",
+    "problem": "invisible"
+  },
+  {
+    "input": "a b",
+    "problem": "invisible"
+  },
+  {
+    "input": "�",
+    "problem": "invisible"
+  },
+  {
+    "input": "<script>",
+    "problem": "symbols"
+  },
+  {
+    "input": "海/棠",
+    "problem": "symbols"
+  },
+  {
+    "input": "海\\棠",
+    "problem": "symbols"
+  },
+  {
+    "input": "海`棠",
+    "problem": "symbols"
+  },
+  {
+    "input": "＜海棠＞",
+    "problem": "symbols"
+  },
+  {
+    "input": "---",
+    "problem": "visible"
+  },
+  {
+    "input": "́️",
+    "problem": "combining"
+  },
+  {
+    "input": "管理员",
+    "problem": "chinese"
+  },
+  {
+    "input": "MIKA 官方客服",
+    "problem": "chinese"
+  },
+  {
+    "input": "管-理-員01",
+    "problem": "chinese"
+  },
+  {
+    "input": "系 统 通 知",
+    "problem": "chinese"
+  },
+  {
+    "input": "AdMiN",
+    "problem": "reserved"
+  },
+  {
+    "input": "ＡＤＭＩＮ123",
+    "problem": "reserved"
+  },
+  {
+    "input": "a.d-m_i n",
+    "problem": "reserved"
+  },
+  {
+    "input": "ádmin",
+    "problem": "reserved"
+  },
+  {
+    "input": "Mika-Support01",
+    "problem": "reserved"
+  },
+  {
+    "input": "root",
+    "problem": "reserved"
+  },
+  {
+    "input": "fuck",
+    "problem": "content"
+  },
+  {
+    "input": "ＦＵＣＫ",
+    "problem": "content"
+  },
+  {
+    "input": "f.u-c_k",
+    "problem": "content"
+  },
+  {
+    "input": "fuck-123",
+    "problem": "content"
+  },
+  {
+    "input": "fuck123",
+    "problem": "content"
+  },
+  {
+    "input": "99bitch",
+    "problem": "content"
+  },
+  {
+    "input": "傻-逼",
+    "problem": "chinese"
+  },
+  {
+    "input": "操 你 媽",
+    "problem": "chinese"
+  },
+  {
+    "input": "色.情客服",
+    "problem": "chinese"
+  },
+  {
+    "input": "裸 聊123",
+    "problem": "chinese"
+  },
+  {
+    "input": "child-porn",
+    "problem": "content"
+  },
+  {
+    "input": "黑鬼",
+    "problem": "chinese"
+  },
+  {
+    "input": "  海棠 🌸  ",
+    "problem": "chinese"
+  },
+  {
+    "input": "家人👨‍👩‍👧‍👦",
+    "problem": "chinese"
+  },
+  {
+    "input": "👩🏽‍💻",
+    "problem": ""
+  },
+  {
+    "input": "🌸",
+    "problem": ""
+  },
+  {
+    "input": "❤️",
+    "problem": ""
+  },
+  {
+    "input": "张三",
+    "problem": "chinese"
+  },
+  {
+    "input": "123",
+    "problem": ""
+  },
+  {
+    "input": "海棠_123-测试",
+    "problem": "chinese"
+  },
+  {
+    "input": "O'Connor",
+    "problem": ""
+  },
+  {
+    "input": "José",
+    "problem": ""
+  },
+  {
+    "input": "José",
+    "problem": ""
+  },
+  {
+    "input": "Scunthorpe",
+    "problem": ""
+  },
+  {
+    "input": "Sussex",
+    "problem": ""
+  },
+  {
+    "input": "Dickens",
+    "problem": ""
+  },
+  {
+    "input": "Adminson",
+    "problem": ""
+  },
+  {
+    "input": "海棠爱好者",
+    "problem": "chinese"
+  },
+  {
+    "input": "一般用户",
+    "problem": "chinese"
+  },
+  {
+    "input": "𝒶𝒹𝓂𝒾𝓃",
+    "problem": "reserved"
+  },
+  {
+    "input": "𝕒𝕕𝕞𝕚𝕟",
+    "problem": "reserved"
+  },
+  {
+    "input": "ⓐⓓⓜⓘⓝ",
+    "problem": "reserved"
+  },
+  {
+    "input": "ᴬᴰᴹᴵᴺ",
+    "problem": "reserved"
+  },
+  {
+    "input": "ádmín",
+    "problem": "reserved"
+  },
+  {
+    "input": "adm1n",
+    "problem": "reserved"
+  },
+  {
+    "input": "@dm1n",
+    "problem": "reserved"
+  },
+  {
+    "input": "99adm1n88",
+    "problem": "reserved"
+  },
+  {
+    "input": "r00t",
+    "problem": "reserved"
+  },
+  {
+    "input": "0fficial",
+    "problem": "reserved"
+  },
+  {
+    "input": "ѕуѕtеm",
+    "problem": "reserved"
+  },
+  {
+    "input": "mіkа",
+    "problem": "reserved"
+  },
+  {
+    "input": "suρρort",
+    "problem": "reserved"
+  },
+  {
+    "input": "m1k@-support",
+    "problem": "reserved"
+  },
+  {
+    "input": "M1kaTeam",
+    "problem": "reserved"
+  },
+  {
+    "input": "Mika-service",
+    "problem": "reserved"
+  },
+  {
+    "input": "admin张三",
+    "problem": "chinese"
+  },
+  {
+    "input": "张三ADMIN",
+    "problem": "chinese"
+  },
+  {
+    "input": "a.d.m.i.n海棠",
+    "problem": "chinese"
+  },
+  {
+    "input": "管1理2员",
+    "problem": "chinese"
+  },
+  {
+    "input": "認證用戶",
+    "problem": "chinese"
+  },
+  {
+    "input": "认证账号123",
+    "problem": "chinese"
+  },
+  {
+    "input": "平臺公告",
+    "problem": "chinese"
+  },
+  {
+    "input": "平台通知",
+    "problem": "chinese"
+  },
+  {
+    "input": "站長",
+    "problem": "chinese"
+  },
+  {
+    "input": "STAFF",
+    "problem": "reserved"
+  },
+  {
+    "input": "Security",
+    "problem": "reserved"
+  },
+  {
+    "input": "𝔣𝔲𝔠𝔨",
+    "problem": "content"
+  },
+  {
+    "input": "ⓕⓤⓒⓚ",
+    "problem": "content"
+  },
+  {
+    "input": "fúck",
+    "problem": "content"
+  },
+  {
+    "input": "sh1t",
+    "problem": "content"
+  },
+  {
+    "input": "$h!t",
+    "problem": "content"
+  },
+  {
+    "input": "b1tch",
+    "problem": "content"
+  },
+  {
+    "input": "b!tch",
+    "problem": "content"
+  },
+  {
+    "input": "p0rn",
+    "problem": "content"
+  },
+  {
+    "input": "p0rn99",
+    "problem": "content"
+  },
+  {
+    "input": "f.u.c.k海棠",
+    "problem": "chinese"
+  },
+  {
+    "input": "张三f.u.c.k",
+    "problem": "chinese"
+  },
+  {
+    "input": "色1情",
+    "problem": "chinese"
+  },
+  {
+    "input": "裸2聊",
+    "problem": "chinese"
+  },
+  {
+    "input": "約-炮",
+    "problem": "chinese"
+  },
+  {
+    "input": "狗-日-的",
+    "problem": "chinese"
+  },
+  {
+    "input": "去你媽",
+    "problem": "chinese"
+  },
+  {
+    "input": "招嫖",
+    "problem": "chinese"
+  },
+  {
+    "input": "成人影片",
+    "problem": "chinese"
+  },
+  {
+    "input": "hentai",
+    "problem": "content"
+  },
+  {
+    "input": "出售枪支",
+    "problem": "chinese"
+  },
+  {
+    "input": "贩卖毒品",
+    "problem": "chinese"
+  },
+  {
+    "input": "a᠋b",
+    "problem": "invisible"
+  },
+  {
+    "input": "a͏b",
+    "problem": "invisible"
+  },
+  {
+    "input": "a឴b",
+    "problem": "invisible"
+  },
+  {
+    "input": "aᅟb",
+    "problem": "invisible"
+  },
+  {
+    "input": "aﾠb",
+    "problem": "invisible"
+  },
+  {
+    "input": "a⁠b",
+    "problem": "invisible"
+  },
+  {
+    "input": "️",
+    "problem": "invisible"
+  },
+  {
+    "input": "a️b",
+    "problem": "invisible"
+  },
+  {
+    "input": "a󠄀b",
+    "problem": "invisible"
+  },
+  {
+    "input": "🌸️️",
+    "problem": "invisible"
+  },
+  {
+    "input": "🌸‍",
+    "problem": "invisible"
+  },
+  {
+    "input": "‍🌸",
+    "problem": "invisible"
+  },
+  {
+    "input": "🌸‍abc",
+    "problem": "invisible"
+  },
+  {
+    "input": "́海棠",
+    "problem": "combining"
+  },
+  {
+    "input": "海棠 ́",
+    "problem": "combining"
+  },
+  {
+    "input": "á̂̃̄̅",
+    "problem": "combining"
+  },
+  {
+    "input": "﹤script﹥",
+    "problem": "symbols"
+  },
+  {
+    "input": "海∕棠",
+    "problem": "symbols"
+  },
+  {
+    "input": "海⁄棠",
+    "problem": "symbols"
+  },
+  {
+    "input": "海⧵棠",
+    "problem": "symbols"
+  },
+  {
+    "input": "海∖棠",
+    "problem": "symbols"
+  },
+  {
+    "input": "海﹨棠",
+    "problem": "symbols"
+  },
+  {
+    "input": "海棠👩🏽‍💻",
+    "problem": "chinese"
+  },
+  {
+    "input": "🏳️‍🌈",
+    "problem": ""
+  },
+  {
+    "input": "1️⃣",
+    "problem": ""
+  },
+  {
+    "input": "🇨🇳",
+    "problem": ""
+  },
+  {
+    "input": "भारत",
+    "problem": ""
+  },
+  {
+    "input": "العربية",
+    "problem": ""
+  },
+  {
+    "input": "नमस्ते",
+    "problem": ""
+  },
+  {
+    "input": "Ann-Marie",
+    "problem": ""
+  },
+  {
+    "input": "François",
+    "problem": ""
+  },
+  {
+    "input": "Zoë",
+    "problem": ""
+  },
+  {
+    "input": "Åsa",
+    "problem": ""
+  },
+  {
+    "input": "Ａｌｉｃｅ",
+    "problem": ""
+  },
+  {
+    "input": "𝓐𝓵𝓲𝓬𝓮",
+    "problem": ""
+  },
+  {
+    "input": "Mikayla",
+    "problem": ""
+  },
+  {
+    "input": "AdministrationFan",
+    "problem": ""
+  },
+  {
+    "input": "Supporter",
+    "problem": ""
+  },
+  {
+    "input": "Sexsmith",
+    "problem": ""
+  },
+  {
+    "input": "Ashita",
+    "problem": ""
+  },
+  {
+    "input": "系统设计爱好者",
+    "problem": "chinese"
+  },
+  {
+    "input": "平台使用者",
+    "problem": "chinese"
+  },
+  {
+    "input": "中国海棠123",
+    "problem": "chinese"
+  },
+  {
+    "input": "山田太郎",
+    "problem": "chinese"
+  },
+  {
+    "input": "가나다",
+    "problem": ""
+  },
+  {
+    "input": "Alice中文",
+    "problem": "chinese"
+  },
+  {
+    "input": "繁體名字",
+    "problem": "chinese"
+  },
+  {
+    "input": "𠮷",
+    "problem": "chinese"
+  },
+  {
+    "input": "𠀀",
+    "problem": "chinese"
+  },
+  {
+    "input": "𱍐",
+    "problem": "chinese"
+  },
+  {
+    "input": "金",
+    "problem": "chinese"
+  },
+  {
+    "input": "⼀",
+    "problem": "chinese"
+  },
+  {
+    "input": "㊥",
+    "problem": "chinese"
+  },
+  {
+    "input": "㍿",
+    "problem": "chinese"
+  },
+  {
+    "input": "Alice 🌸",
+    "problem": ""
+  },
+  {
+    "input": "Alice👩🏽‍💻",
+    "problem": ""
+  },
+  {
+    "input": "カタカナ",
+    "problem": ""
+  },
+  {
+    "input": "한글",
+    "problem": ""
+  }
+]

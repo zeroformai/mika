@@ -18,17 +18,19 @@ type savedModelContext struct {
 	FetchedAt time.Time             `json:"fetched_at"`
 }
 
-func (s *Server) modelContextCachePath() string {
+func (s *Server) modelContextCachePath(models ...string) string {
+	cfg := s.cfg.forModel(models...)
 	if s.cfg.DataDir == "" {
 		return ""
 	}
-	key := canonicalModelEndpoint(s.cfg.OpenAIBaseURL) + "\x00" + s.cfg.OpenAIModel
+	key := canonicalModelEndpoint(cfg.OpenAIBaseURL) + "\x00" + cfg.OpenAIModel
 	sum := sha256.Sum256([]byte(key))
 	return filepath.Join(s.cfg.DataDir, "model-context", hex.EncodeToString(sum[:])+".json")
 }
 
-func (s *Server) readModelContextCache() (protocol.ModelContext, time.Time) {
-	path := s.modelContextCachePath()
+func (s *Server) readModelContextCache(models ...string) (protocol.ModelContext, time.Time) {
+	cfg := s.cfg.forModel(models...)
+	path := s.modelContextCachePath(cfg.OpenAIModel)
 	if path == "" {
 		return protocol.ModelContext{}, time.Time{}
 	}
@@ -37,22 +39,23 @@ func (s *Server) readModelContextCache() (protocol.ModelContext, time.Time) {
 		return protocol.ModelContext{}, time.Time{}
 	}
 	var saved savedModelContext
-	if json.Unmarshal(data, &saved) != nil || canonicalModelEndpoint(saved.BaseURL) != canonicalModelEndpoint(s.cfg.OpenAIBaseURL) || saved.Info.Model != s.cfg.OpenAIModel || saved.Info.ContextTokens <= 0 || saved.Info.Source == "" || saved.FetchedAt.IsZero() || saved.FetchedAt.After(time.Now().Add(time.Minute)) {
+	if json.Unmarshal(data, &saved) != nil || canonicalModelEndpoint(saved.BaseURL) != canonicalModelEndpoint(cfg.OpenAIBaseURL) || saved.Info.Model != cfg.OpenAIModel || saved.Info.ContextTokens <= 0 || saved.Info.Source == "" || saved.FetchedAt.IsZero() || saved.FetchedAt.After(time.Now().Add(time.Minute)) {
 		return protocol.ModelContext{}, time.Time{}
 	}
 	return saved.Info, saved.FetchedAt
 }
 
-func (s *Server) writeModelContextCache(info protocol.ModelContext) error {
-	path := s.modelContextCachePath()
+func (s *Server) writeModelContextCache(info protocol.ModelContext, models ...string) error {
+	cfg := s.cfg.forModel(models...)
+	path := s.modelContextCachePath(cfg.OpenAIModel)
 	if path == "" {
 		return nil
 	}
-	if info.Model != s.cfg.OpenAIModel || info.ContextTokens <= 0 || info.Source == "" {
+	if info.Model != cfg.OpenAIModel || info.ContextTokens <= 0 || info.Source == "" {
 		return fmt.Errorf("refusing invalid model context metadata")
 	}
 	data, err := json.MarshalIndent(savedModelContext{
-		BaseURL:   canonicalModelEndpoint(s.cfg.OpenAIBaseURL),
+		BaseURL:   canonicalModelEndpoint(cfg.OpenAIBaseURL),
 		Info:      info,
 		FetchedAt: time.Now().UTC(),
 	}, "", "  ")

@@ -11,7 +11,7 @@
           clearTimeout(timer);
           script.remove();
           library = null;
-          reject(new Error('安全验证加载失败，请重新发送消息以重试。'));
+          reject(new Error('安全验证加载失败，请重试。'));
         };
         script.src = '/captcha/assets/captcha.js';
         script.onload = () => { clearTimeout(timer); window.Captcha ? resolve() : fail(); };
@@ -22,7 +22,7 @@
     return library;
   }
 
-  window.verifyMessageCaptcha = async () => {
+  window.verifyCaptcha = async ({ action = 'message', cancelMessage = '已取消安全验证，消息尚未发送。' } = {}) => {
     if (active) throw new Error('请先完成当前安全验证。');
     active = true;
     const dialog = document.getElementById('message-captcha-dialog');
@@ -41,7 +41,7 @@
           settled = true;
           error ? reject(error) : resolve(token);
         };
-        const cancelled = () => finish(null, new Error('已取消安全验证，消息尚未发送。'));
+        const cancelled = () => finish(null, new Error(cancelMessage));
         cancel.addEventListener('click', cancelled, { signal: events.signal });
         dialog.addEventListener('cancel', event => {
           event.preventDefault();
@@ -56,7 +56,7 @@
             await loadCaptcha();
             if (settled) return;
             captcha = window.Captcha.render(container, {
-              apiUrl: '/captcha/v1', assetBaseUrl: '/captcha/assets/', action: 'message',
+              apiUrl: '/captcha/v1', assetBaseUrl: '/captcha/assets/', action,
               prewarm: false,
               onSuccess: token => finish(token),
               onError: () => { status.textContent = '验证失败，请点击上方验证按钮重试，或取消发送。'; },
@@ -92,4 +92,5 @@
       if (previousFocus?.isConnected) previousFocus.focus();
     }
   };
+  window.verifyMessageCaptcha = () => window.verifyCaptcha();
 })();

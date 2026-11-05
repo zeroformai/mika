@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"mika/internal/mailer"
 	"mika/internal/websearch"
 )
 
@@ -25,17 +26,24 @@ type Config struct {
 	CaptchaEnabled       bool
 	CaptchaNode          string
 	MCPConfigPath        string
+	GitHubClientID       string
+	GitHubClientSecret   string
 	WebSearch            websearch.Config
+	SMTP                 mailer.Config
 	Port                 string
 	ProxyPort            string
 	OpenAIBaseURL        string
 	OpenAIAPIKey         string
 	OpenAIModel          string
+	UltraBaseURL         string
+	UltraAPIKey          string
+	UltraContextTokens   int
 	MaxSteps             int
 	ContextTokens        int
 	WorkingContextTokens int
 	BashTimeoutSec       int
 	TurnTimeoutSec       int
+	WeeklyTokenLimit     int64
 }
 
 // FindRoot locates the directory that contains the web assets.
@@ -65,15 +73,26 @@ func Load(root string) Config {
 	host := getenv("MIKA_HOST", "127.0.0.1")
 	port := getenv("MIKA_PORT", "8765")
 	return Config{
-		Root:           root,
-		DataDir:        filepath.Join(root, "data"),
-		StaticDir:      filepath.Join(root, "static"),
-		Host:           host,
-		PublicOrigin:   getenv("MIKA_PUBLIC_ORIGIN", ""),
-		ProxySecret:    os.Getenv("MIKA_PROXY_SECRET"),
-		CaptchaEnabled: getenv("MIKA_CAPTCHA_ENABLED", "true") != "false",
-		CaptchaNode:    getenv("MIKA_CAPTCHA_NODE", "node"),
-		MCPConfigPath:  getenv("MIKA_MCP_CONFIG", ""),
+		Root:               root,
+		DataDir:            filepath.Join(root, "data"),
+		StaticDir:          filepath.Join(root, "static"),
+		Host:               host,
+		PublicOrigin:       getenv("MIKA_PUBLIC_ORIGIN", ""),
+		ProxySecret:        os.Getenv("MIKA_PROXY_SECRET"),
+		CaptchaEnabled:     getenv("MIKA_CAPTCHA_ENABLED", "true") != "false",
+		CaptchaNode:        getenv("MIKA_CAPTCHA_NODE", "node"),
+		MCPConfigPath:      getenv("MIKA_MCP_CONFIG", ""),
+		GitHubClientID:     os.Getenv("MIKA_GITHUB_CLIENT_ID"),
+		GitHubClientSecret: os.Getenv("MIKA_GITHUB_CLIENT_SECRET"),
+		SMTP: mailer.Config{
+			Host:               getenv("MIKA_SMTP_HOST", ""),
+			Port:               getenvInt("MIKA_SMTP_PORT", 465),
+			Security:           strings.ToLower(getenv("MIKA_SMTP_SECURITY", "tls")),
+			Username:           os.Getenv("MIKA_SMTP_USERNAME"),
+			Password:           os.Getenv("MIKA_SMTP_PASSWORD"),
+			From:               getenv("MIKA_SMTP_FROM", os.Getenv("MIKA_SMTP_USERNAME")),
+			InsecureSkipVerify: getenv("MIKA_SMTP_INSECURE_SKIP_VERIFY", "false") == "true",
+		},
 		WebSearch: websearch.Config{
 			Provider:   getenv("MIKA_WEB_SEARCH_PROVIDER", "auto"),
 			TavilyKey:  os.Getenv("TAVILY_API_KEY"),
@@ -85,11 +104,15 @@ func Load(root string) Config {
 		OpenAIBaseURL:        strings.TrimRight(getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"), "/"),
 		OpenAIAPIKey:         os.Getenv("OPENAI_API_KEY"),
 		OpenAIModel:          getenv("OPENAI_MODEL", "gpt-4.1-mini"),
+		UltraBaseURL:         strings.TrimRight(getenv("MIKA_ULTRA_BASE_URL", "https://www.hejuapi.com/v1"), "/"),
+		UltraAPIKey:          os.Getenv("MIKA_ULTRA_API_KEY"),
+		UltraContextTokens:   getenvInt("MIKA_ULTRA_CONTEXT_TOKENS", 1_000_000),
 		MaxSteps:             getenvInt("MIKA_MAX_STEPS", 15),
 		ContextTokens:        getenvInt("MIKA_CONTEXT_TOKENS", 0),
 		WorkingContextTokens: getenvInt("MIKA_WORKING_CONTEXT_TOKENS", 16000),
 		BashTimeoutSec:       getenvInt("MIKA_BASH_TIMEOUT", 30),
 		TurnTimeoutSec:       getenvInt("MIKA_TURN_TIMEOUT", 7200),
+		WeeklyTokenLimit:     int64(getenvInt("MIKA_WEEKLY_TOKEN_LIMIT", defaultWeeklyTokenLimit)),
 	}
 }
 

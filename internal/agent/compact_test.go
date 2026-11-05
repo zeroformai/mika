@@ -397,11 +397,19 @@ func TestContextEstimateCountsArgumentsAndChinese(t *testing.T) {
 }
 
 func TestSingleOversizedToolResultUsesPreviewBeforeSummary(t *testing.T) {
+	// Leave room for built-in tool schemas, including work mode ZIP delivery,
+	// while keeping the unabridged tool result larger than the model window.
+	const windowTokens = 6144
 	var calls atomic.Int32
 	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		request := readContextRequest(t, r)
 		calls.Add(1)
-		if len(request.Tools) == 0 || estimateRequest(request.Messages) >= 4096*4/5 {
+		var schemas []map[string]any
+		if err := json.Unmarshal(request.Tools, &schemas); err != nil {
+			t.Error(err)
+			return
+		}
+		if len(schemas) == 0 || estimateRequestWithTools(request.Messages, schemas) >= windowTokens*4/5 {
 			t.Error("oversized result did not use a bounded request preview")
 		}
 		checkToolPairs(t, request.Messages)
@@ -409,7 +417,7 @@ func TestSingleOversizedToolResultUsesPreviewBeforeSummary(t *testing.T) {
 	}))
 	defer llm.Close()
 	ag := testAgent(t, llm.URL, 2)
-	ag.cfg.ContextTokens = 4096
+	ag.cfg.ContextTokens = windowTokens
 	seedContext(t, ag, 1, 16000)
 	user := ag.convo[1]
 	changed, err := ag.compactContext(t.Context(), false)

@@ -18,18 +18,25 @@ var ErrNotFound = errors.New("not found")
 
 // User is a local account recorded on this machine.
 type User struct {
-	ID        string
-	Email     string
-	FirstName string
-	LastName  string
-	CreatedAt string
-	UpdatedAt string
+	ID                        string
+	Email                     string
+	Username                  string
+	FirstName                 string
+	LastName                  string
+	CreatedAt                 string
+	UpdatedAt                 string
+	PasswordUpgradeRequired   bool // Status of the session used to load this user.
+	EmailVerifiedAt           string
+	LoginEmailVerification    bool
+	EmailVerificationRequired bool // Pending verification for the loaded session.
 }
 
 // Task is one container-backed agent session.
 type Task struct {
 	ID          string
 	UserID      string
+	Mode        string
+	Repository  string
 	Title       string
 	TitleAuto   bool
 	ContainerID string
@@ -38,6 +45,7 @@ type Task struct {
 	Status      string
 	CreatedAt   string
 	UpdatedAt   string
+	SeenSeq     *int64 // nil identifies tasks created before account-wide read tracking.
 }
 
 // Message is a user message stored for the task record.
@@ -96,6 +104,7 @@ func (s *Store) UpsertUser(user User) (User, error) {
 		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			email = excluded.email,
+			email_verified_at = CASE WHEN lower(trim(users.email)) = lower(trim(excluded.email)) THEN users.email_verified_at ELSE '' END,
 			first_name = excluded.first_name,
 			last_name = excluded.last_name,
 			updated_at = excluded.updated_at`,
@@ -138,7 +147,7 @@ func (s *Store) CreateUser(email, passwordHash string) (User, error) {
 
 func (s *Store) UserByEmail(email string) (User, string, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
-	row := s.db.QueryRow(`SELECT id, email, first_name, last_name, password_hash, created_at, updated_at FROM users WHERE lower(trim(email)) = ?`, email)
+	row := s.db.QueryRow(`SELECT id, email, username, first_name, last_name, password_hash, created_at, updated_at, email_verified_at, login_email_verification FROM users WHERE lower(trim(email)) = ?`, email)
 	user, hash, err := scanUser(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, "", ErrNotFound
@@ -147,7 +156,7 @@ func (s *Store) UserByEmail(email string) (User, string, error) {
 }
 
 func (s *Store) userByID(id string) (User, error) {
-	row := s.db.QueryRow(`SELECT id, email, first_name, last_name, password_hash, created_at, updated_at FROM users WHERE id = ?`, id)
+	row := s.db.QueryRow(`SELECT id, email, username, first_name, last_name, password_hash, created_at, updated_at, email_verified_at, login_email_verification FROM users WHERE id = ?`, id)
 	user, _, err := scanUser(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, ErrNotFound
@@ -159,9 +168,76 @@ func (s *Store) CreateSession(userID, tokenHash string, expires time.Time) error
 	return s.replaceSession(userID, tokenHash, "", expires)
 }
 
+func (s *Store) UpdateUsername(userID, username string) error {
+	if message := usernameProblem(username); message != "" {
+		if usernameHasChinese(username) {
+			// Old clients may re-submit their unchanged Chinese username. Read
+			// the current persisted value and return without writing anything.
+			var unchanged bool
+			if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND username = ?)`, userID, username).Scan(&unchanged); err != nil {
+				return err
+			}
+			if unchanged {
+				return nil
+			}
+		}
+		return errors.New(message)
+	}
+	username = strings.Trim(username, " ")
+	result, err := s.db.Exec(`UPDATE users SET username = ?, updated_at = ? WHERE id = ?`, username, now(), userID)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+// ChangePassword commits the credential and session changes together. The
+// previous hash prevents concurrent requests from overwriting a newer password.
+func (s *Store) ChangePassword(userID, oldHash, newHash, currentTokenHash string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec(`UPDATE users SET password_hash = ?, updated_at = ?
+		WHERE id = ? AND password_hash = ? AND EXISTS (
+			SELECT 1 FROM sessions WHERE token_hash = ? AND user_id = users.id
+			AND julianday(expires_at) > julianday('now')
+		)`, newHash, now(), userID, oldHash, currentTokenHash)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return ErrNotFound
+	}
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ? AND token_hash != ?`, userID, currentTokenHash); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE sessions SET password_upgrade_required = 0 WHERE token_hash = ? AND user_id = ?`, currentTokenHash, userID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // replaceSession rotates this browser's session atomically, including when the
 // browser switches accounts. A failed insert must leave the old session intact.
 func (s *Store) replaceSession(userID, tokenHash, previousHash string, expires time.Time) error {
+	return s.replaceSessionWithPasswordStatus(userID, tokenHash, previousHash, expires, false)
+}
+
+func (s *Store) replaceSessionWithPasswordStatus(userID, tokenHash, previousHash string, expires time.Time, upgradeRequired bool) error {
+	return s.replaceSessionWithVerification(userID, tokenHash, previousHash, expires, upgradeRequired, false)
+}
+
+func (s *Store) replaceSessionWithVerification(userID, tokenHash, previousHash string, expires time.Time, upgradeRequired, verificationRequired bool) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -170,8 +246,8 @@ func (s *Store) replaceSession(userID, tokenHash, previousHash string, expires t
 	if _, err := tx.Exec(`DELETE FROM sessions WHERE token_hash = ? OR julianday(expires_at) <= julianday('now')`, previousHash); err != nil {
 		return err
 	}
-	_, err = tx.Exec(`INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)`,
-		tokenHash, userID, expires.UTC().Format(time.RFC3339Nano), now())
+	_, err = tx.Exec(`INSERT INTO sessions (token_hash, user_id, expires_at, created_at, password_upgrade_required, email_verification_required) VALUES (?, ?, ?, ?, ?, ?)`,
+		tokenHash, userID, expires.UTC().Format(time.RFC3339Nano), now(), upgradeRequired, verificationRequired)
 	if err != nil {
 		return err
 	}
@@ -184,11 +260,11 @@ func (s *Store) DeleteSession(tokenHash string) error {
 }
 
 func (s *Store) UserBySession(tokenHash string) (User, error) {
-	row := s.db.QueryRow(`SELECT u.id, u.email, u.first_name, u.last_name, u.created_at, u.updated_at, s.expires_at
+	row := s.db.QueryRow(`SELECT u.id, u.email, u.username, u.first_name, u.last_name, u.created_at, u.updated_at, s.expires_at, s.password_upgrade_required, u.email_verified_at, u.login_email_verification, s.email_verification_required
 		FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND u.password_hash != ''`, tokenHash)
 	var user User
 	var expires string
-	err := row.Scan(&user.ID, &user.Email, &user.FirstName, &user.LastName, &user.CreatedAt, &user.UpdatedAt, &expires)
+	err := row.Scan(&user.ID, &user.Email, &user.Username, &user.FirstName, &user.LastName, &user.CreatedAt, &user.UpdatedAt, &expires, &user.PasswordUpgradeRequired, &user.EmailVerifiedAt, &user.LoginEmailVerification, &user.EmailVerificationRequired)
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, ErrNotFound
 	}
@@ -204,6 +280,21 @@ func (s *Store) UserBySession(tokenHash string) (User, error) {
 }
 
 func (s *Store) Insert(userID, title string) (Task, error) {
+	return s.InsertWithMode(userID, title, taskModeWork)
+}
+
+func (s *Store) InsertWithMode(userID, title, mode string, repositories ...string) (Task, error) {
+	mode, err := normalizeTaskMode(mode)
+	if err != nil {
+		return Task{}, err
+	}
+	repository := ""
+	if len(repositories) > 0 {
+		repository = strings.TrimSpace(repositories[0])
+	}
+	if repository != "" && (mode != taskModeCode || !repositoryName.MatchString(repository)) {
+		return Task{}, errors.New("invalid task repository")
+	}
 	userID = strings.TrimSpace(userID)
 	if userID == "" {
 		return Task{}, errors.New("task user is required")
@@ -223,8 +314,8 @@ func (s *Store) Insert(userID, title string) (Task, error) {
 		return Task{}, err
 	}
 	stamp := now()
-	_, err = s.db.Exec(`INSERT INTO tasks (id, user_id, title, title_auto, container_id, host_port, token, status, created_at, updated_at)
-		VALUES (?, ?, ?, ?, '', 0, ?, 'creating', ?, ?)`, id, userID, title, auto, token, stamp, stamp)
+	_, err = s.db.Exec(`INSERT INTO tasks (id, user_id, mode, repository, title, title_auto, container_id, host_port, token, status, created_at, updated_at, seen_seq)
+		VALUES (?, ?, ?, ?, ?, ?, '', 0, ?, 'creating', ?, ?, 0)`, id, userID, mode, repository, title, auto, token, stamp, stamp)
 	if err != nil {
 		return Task{}, err
 	}
@@ -232,13 +323,22 @@ func (s *Store) Insert(userID, title string) (Task, error) {
 }
 
 func (s *Store) List() ([]Task, error) {
-	return s.list(`SELECT id, user_id, title, title_auto, container_id, host_port, token, status, created_at, updated_at
+	return s.list(`SELECT id, user_id, mode, repository, title, title_auto, container_id, host_port, token, status, created_at, updated_at, seen_seq
 		FROM tasks ORDER BY updated_at DESC`)
 }
 
 func (s *Store) ListByUser(userID string) ([]Task, error) {
-	return s.list(`SELECT id, user_id, title, title_auto, container_id, host_port, token, status, created_at, updated_at
+	return s.list(`SELECT id, user_id, mode, repository, title, title_auto, container_id, host_port, token, status, created_at, updated_at, seen_seq
 		FROM tasks WHERE user_id = ? ORDER BY updated_at DESC`, userID)
+}
+
+func (s *Store) ListByUserMode(userID, mode string) ([]Task, error) {
+	mode, err := normalizeTaskMode(mode)
+	if err != nil {
+		return nil, err
+	}
+	return s.list(`SELECT id, user_id, mode, repository, title, title_auto, container_id, host_port, token, status, created_at, updated_at, seen_seq
+		FROM tasks WHERE user_id = ? AND mode = ? ORDER BY updated_at DESC`, userID, mode)
 }
 
 func (s *Store) list(query string, args ...any) ([]Task, error) {
@@ -259,12 +359,12 @@ func (s *Store) list(query string, args ...any) ([]Task, error) {
 }
 
 func (s *Store) Unowned() ([]Task, error) {
-	return s.list(`SELECT id, user_id, title, title_auto, container_id, host_port, token, status, created_at, updated_at
+	return s.list(`SELECT id, user_id, mode, repository, title, title_auto, container_id, host_port, token, status, created_at, updated_at, seen_seq
 		FROM tasks WHERE user_id = '' OR user_id IS NULL ORDER BY created_at`)
 }
 
 func (s *Store) Get(id string) (Task, error) {
-	row := s.db.QueryRow(`SELECT id, user_id, title, title_auto, container_id, host_port, token, status, created_at, updated_at
+	row := s.db.QueryRow(`SELECT id, user_id, mode, repository, title, title_auto, container_id, host_port, token, status, created_at, updated_at, seen_seq
 		FROM tasks WHERE id = ?`, id)
 	task, err := scanTask(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -274,7 +374,7 @@ func (s *Store) Get(id string) (Task, error) {
 }
 
 func (s *Store) TaskByToken(token string) (Task, error) {
-	row := s.db.QueryRow(`SELECT id, user_id, title, title_auto, container_id, host_port, token, status, created_at, updated_at
+	row := s.db.QueryRow(`SELECT id, user_id, mode, repository, title, title_auto, container_id, host_port, token, status, created_at, updated_at, seen_seq
 		FROM tasks WHERE token = ?`, token)
 	task, err := scanTask(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -382,7 +482,7 @@ type scanner interface {
 func scanTask(row scanner) (Task, error) {
 	var task Task
 	var titleAuto int
-	err := row.Scan(&task.ID, &task.UserID, &task.Title, &titleAuto, &task.ContainerID, &task.HostPort, &task.Token, &task.Status, &task.CreatedAt, &task.UpdatedAt)
+	err := row.Scan(&task.ID, &task.UserID, &task.Mode, &task.Repository, &task.Title, &titleAuto, &task.ContainerID, &task.HostPort, &task.Token, &task.Status, &task.CreatedAt, &task.UpdatedAt, &task.SeenSeq)
 	task.TitleAuto = titleAuto != 0
 	return task, err
 }
@@ -390,14 +490,61 @@ func scanTask(row scanner) (Task, error) {
 func scanUser(row scanner) (User, string, error) {
 	var user User
 	var passwordHash string
-	err := row.Scan(&user.ID, &user.Email, &user.FirstName, &user.LastName, &passwordHash, &user.CreatedAt, &user.UpdatedAt)
+	err := row.Scan(&user.ID, &user.Email, &user.Username, &user.FirstName, &user.LastName, &passwordHash, &user.CreatedAt, &user.UpdatedAt, &user.EmailVerifiedAt, &user.LoginEmailVerification)
 	return user, passwordHash, err
 }
 
 func (s *Store) migrate() error {
+	for _, migration := range []struct{ table, column string }{
+		{"account_token_usage", "ultra_used"},
+		{"account_short_token_usage", "ultra_used"},
+		{"token_reservations", "ultra"},
+		{"account_token_usage", "code_discount_quarters"},
+		{"account_short_token_usage", "code_discount_quarters"},
+		{"token_reservations", "code"},
+		{"account_token_usage", "code_discount_eighths"},
+		{"account_short_token_usage", "code_discount_eighths"},
+	} {
+		table, column := migration.table, migration.column
+		cols, err := s.tableColumns(table)
+		if err != nil {
+			return err
+		}
+		if !cols[column] {
+			if _, err := s.db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` INTEGER NOT NULL DEFAULT 0`); err != nil {
+				return err
+			}
+		}
+	}
+	// Older RESET applications clear raw counters without knowing about the
+	// discount column. Keep their reset atomic and prevent a stale discount from
+	// being applied to new usage after all raw counters have been cleared.
+	for _, table := range []string{"account_token_usage", "account_short_token_usage"} {
+		if _, err := s.db.Exec(`CREATE TRIGGER IF NOT EXISTS ` + table + `_clear_code_discount
+			AFTER UPDATE OF total_used, pro_used, ultra_used ON ` + table + `
+			WHEN NEW.total_used = 0 AND NEW.pro_used = 0 AND NEW.ultra_used = 0 AND NEW.code_discount_quarters != 0
+			BEGIN UPDATE ` + table + ` SET code_discount_quarters = 0 WHERE user_id = NEW.user_id; END`); err != nil {
+			return err
+		}
+	}
+	for _, table := range []string{"account_token_usage", "account_short_token_usage"} {
+		if _, err := s.db.Exec(`CREATE TRIGGER IF NOT EXISTS ` + table + `_clear_code_discount_eighths
+            AFTER UPDATE OF total_used, pro_used, ultra_used ON ` + table + `
+            WHEN NEW.total_used = 0 AND NEW.pro_used = 0 AND NEW.ultra_used = 0 AND NEW.code_discount_eighths != 0
+            BEGIN UPDATE ` + table + ` SET code_discount_eighths = 0 WHERE user_id = NEW.user_id; END`); err != nil {
+			return err
+		}
+	}
 	taskCols, err := s.tableColumns("tasks")
 	if err != nil {
 		return err
+	}
+	// Preserve the distinction between legacy tasks without a server read marker
+	// and new tasks whose events really have not been read yet.
+	if !taskCols["seen_seq"] {
+		if _, err := s.db.Exec(`ALTER TABLE tasks ADD COLUMN seen_seq INTEGER`); err != nil {
+			return err
+		}
 	}
 	if !taskCols["title_auto"] {
 		if _, err := s.db.Exec(`ALTER TABLE tasks ADD COLUMN title_auto INTEGER NOT NULL DEFAULT 1`); err != nil {
@@ -409,8 +556,19 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
-	// Match both the account filter and ordering used by the sidebar poll.
+	if !taskCols["mode"] {
+		if _, err := s.db.Exec(`ALTER TABLE tasks ADD COLUMN mode TEXT NOT NULL DEFAULT 'work'`); err != nil {
+			return err
+		}
+	}
+	if !taskCols["repository"] {
+		if _, err := s.db.Exec(`ALTER TABLE tasks ADD COLUMN repository TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	// Match the account and mode filters and ordering used by the sidebar poll.
 	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_tasks_user_updated ON tasks(user_id, updated_at DESC);
+		CREATE INDEX IF NOT EXISTS idx_tasks_user_mode_updated ON tasks(user_id, mode, updated_at DESC);
 		DROP INDEX IF EXISTS idx_tasks_user`); err != nil {
 		return err
 	}
@@ -420,6 +578,22 @@ func (s *Store) migrate() error {
 	}
 	if !userCols["password_hash"] {
 		if _, err := s.db.Exec(`ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if !userCols["username"] {
+		if _, err := s.db.Exec(`ALTER TABLE users ADD COLUMN username TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	// Existing accounts stay unverified until they prove email ownership.
+	if !userCols["email_verified_at"] {
+		if _, err := s.db.Exec(`ALTER TABLE users ADD COLUMN email_verified_at TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if !userCols["login_email_verification"] {
+		if _, err := s.db.Exec(`ALTER TABLE users ADD COLUMN login_email_verification INTEGER NOT NULL DEFAULT 1`); err != nil {
 			return err
 		}
 	}
@@ -435,7 +609,24 @@ func (s *Store) migrate() error {
 		expires_at TEXT NOT NULL,
 		created_at TEXT NOT NULL
 	)`)
-	return err
+	if err != nil {
+		return err
+	}
+	sessionCols, err := s.tableColumns("sessions")
+	if err != nil {
+		return err
+	}
+	if !sessionCols["password_upgrade_required"] {
+		if _, err := s.db.Exec(`ALTER TABLE sessions ADD COLUMN password_upgrade_required INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	if !sessionCols["email_verification_required"] {
+		if _, err := s.db.Exec(`ALTER TABLE sessions ADD COLUMN email_verification_required INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) tableColumns(table string) (map[string]bool, error) {
@@ -500,12 +691,49 @@ func sqliteDSN(path string) (string, error) {
 }
 
 const schema = `
+CREATE TABLE IF NOT EXISTS account_token_usage (
+	user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+	total_used INTEGER NOT NULL DEFAULT 0,
+	pro_used INTEGER NOT NULL DEFAULT 0,
+	ultra_used INTEGER NOT NULL DEFAULT 0,
+	code_discount_quarters INTEGER NOT NULL DEFAULT 0,
+	code_discount_eighths INTEGER NOT NULL DEFAULT 0,
+	resets_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS token_reservations (
+	id TEXT PRIMARY KEY,
+	user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	tokens INTEGER NOT NULL,
+	pro INTEGER NOT NULL,
+	ultra INTEGER NOT NULL DEFAULT 0,
+	code INTEGER NOT NULL DEFAULT 0,
+	resets_at INTEGER NOT NULL,
+	expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_token_reservations_user ON token_reservations(user_id, resets_at);
+CREATE INDEX IF NOT EXISTS idx_token_reservations_expiry ON token_reservations(expires_at);
+CREATE TABLE IF NOT EXISTS account_short_token_usage (
+	user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+	total_used INTEGER NOT NULL DEFAULT 0,
+	pro_used INTEGER NOT NULL DEFAULT 0,
+	ultra_used INTEGER NOT NULL DEFAULT 0,
+	code_discount_quarters INTEGER NOT NULL DEFAULT 0,
+	code_discount_eighths INTEGER NOT NULL DEFAULT 0,
+	resets_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS short_token_reservations (
+	reservation_id TEXT PRIMARY KEY REFERENCES token_reservations(id) ON DELETE CASCADE,
+	resets_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS users (
 	id TEXT PRIMARY KEY,
 	email TEXT NOT NULL UNIQUE,
+	username TEXT NOT NULL DEFAULT '',
 	first_name TEXT NOT NULL DEFAULT '',
 	last_name TEXT NOT NULL DEFAULT '',
 	password_hash TEXT NOT NULL DEFAULT '',
+	email_verified_at TEXT NOT NULL DEFAULT '',
+	login_email_verification INTEGER NOT NULL DEFAULT 1,
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
@@ -513,11 +741,29 @@ CREATE TABLE IF NOT EXISTS sessions (
 	token_hash TEXT PRIMARY KEY,
 	user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 	expires_at TEXT NOT NULL,
+	password_upgrade_required INTEGER NOT NULL DEFAULT 0,
+	email_verification_required INTEGER NOT NULL DEFAULT 0,
 	created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS github_connections (
+	user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+	login TEXT NOT NULL,
+	github_id INTEGER NOT NULL,
+	token BLOB NOT NULL,
+	method TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS github_oauth_states (
+	state_hash TEXT PRIMARY KEY,
+	user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	session_hash TEXT NOT NULL REFERENCES sessions(token_hash) ON DELETE CASCADE,
+	verifier TEXT NOT NULL,
+	expires_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS tasks (
 	id TEXT PRIMARY KEY,
 	user_id TEXT NOT NULL REFERENCES users(id),
+	mode TEXT NOT NULL DEFAULT 'work',
 	title TEXT NOT NULL,
 	title_auto INTEGER NOT NULL DEFAULT 1,
 	container_id TEXT NOT NULL DEFAULT '',
@@ -525,7 +771,8 @@ CREATE TABLE IF NOT EXISTS tasks (
 	token TEXT NOT NULL,
 	status TEXT NOT NULL,
 	created_at TEXT NOT NULL,
-	updated_at TEXT NOT NULL
+	updated_at TEXT NOT NULL,
+	seen_seq INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS messages (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -536,4 +783,24 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_token ON tasks(token);
+CREATE TABLE IF NOT EXISTS email_challenges (
+	token_hash TEXT PRIMARY KEY,
+	email TEXT NOT NULL,
+	purpose TEXT NOT NULL CHECK(purpose IN ('register', 'verify')),
+	user_id TEXT NOT NULL DEFAULT '',
+	session_hash TEXT NOT NULL DEFAULT '',
+	password_hash TEXT NOT NULL DEFAULT '',
+	code_hash TEXT NOT NULL DEFAULT '',
+	code_expires_at INTEGER NOT NULL DEFAULT 0,
+	expires_at INTEGER NOT NULL,
+	attempts INTEGER NOT NULL DEFAULT 0,
+	delivered INTEGER NOT NULL DEFAULT 0,
+	sent_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_email_challenges_expiry ON email_challenges(expires_at);
+CREATE TABLE IF NOT EXISTS email_send_limits (
+	key TEXT PRIMARY KEY,
+	count INTEGER NOT NULL,
+	resets_at INTEGER NOT NULL
+);
 `

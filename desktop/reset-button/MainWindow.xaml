@@ -1,0 +1,52 @@
+<Window x:Class="Mika.Reset.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Mika RESET" Width="470" Height="600" MinWidth="410" MinHeight="570"
+        WindowStartupLocation="CenterScreen" ResizeMode="CanMinimize" Background="#F7F5F2"
+        FontFamily="Segoe UI, Microsoft YaHei UI" Foreground="#27272A" UseLayoutRounding="True">
+  <Grid Margin="32,30,32,24">
+    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+    <StackPanel HorizontalAlignment="Center">
+      <TextBlock Text="MIKA / RESET" Foreground="#8B8580" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+      <TextBlock Text="恢复全部额度" FontSize="27" FontWeight="SemiBold" Margin="0,14,0,8" HorizontalAlignment="Center"/>
+      <TextBlock Text="所有用户 · 周额度与 5 小时额度" FontSize="13" Foreground="#78716C" HorizontalAlignment="Center"/>
+    </StackPanel>
+    <Button x:Name="ResetButton" Grid.Row="1" Width="224" Height="224" HorizontalAlignment="Center" VerticalAlignment="Center"
+            Cursor="Hand" Click="ResetClicked" AutomationProperties.Name="RESET" FocusVisualStyle="{x:Null}">
+      <Button.Template>
+        <ControlTemplate TargetType="Button">
+          <Grid x:Name="ButtonFace" RenderTransformOrigin="0.5,0.5">
+            <Grid.RenderTransform><ScaleTransform/></Grid.RenderTransform>
+            <Ellipse x:Name="Disc" Fill="#E13935">
+              <Ellipse.Effect><DropShadowEffect Color="#A32420" Opacity="0.24" BlurRadius="24" ShadowDepth="10"/></Ellipse.Effect>
+            </Ellipse>
+            <Ellipse Margin="8" Stroke="#FFFFFF" Opacity="0.18" StrokeThickness="1"/>
+            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            <Ellipse x:Name="FocusRing" Margin="-7" Stroke="#A82420" StrokeThickness="2" Visibility="Collapsed"/>
+          </Grid>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Disc" Property="Fill" Value="#CE2E2A"/></Trigger>
+            <Trigger Property="IsPressed" Value="True"><Setter TargetName="ButtonFace" Property="RenderTransform"><Setter.Value><ScaleTransform ScaleX="0.97" ScaleY="0.97"/></Setter.Value></Setter></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="FocusRing" Property="Visibility" Value="Visible"/></Trigger>
+            <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Disc" Property="Opacity" Value="0.65"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Button.Template>
+      <StackPanel IsHitTestVisible="False">
+        <TextBlock Text="RESET" Foreground="White" FontSize="33" FontWeight="Bold" HorizontalAlignment="Center"/>
+        <TextBlock x:Name="CountdownText" Foreground="#FFF0EF" FontSize="22" FontWeight="Medium" Margin="0,7,0,0" HorizontalAlignment="Center" Visibility="Collapsed"/>
+      </StackPanel>
+    </Button>
+    <StackPanel Grid.Row="2" Margin="0,0,0,26">
+      <TextBlock x:Name="StatusText" Text="点击按钮，开始 10 秒倒计时" TextAlignment="Center" TextWrapping="Wrap" FontSize="15" FontWeight="Medium" MinHeight="23" AutomationProperties.LiveSetting="Polite"/>
+      <TextBlock x:Name="HintText" Text="倒计时期间再次点击即可取消" TextAlignment="Center" Foreground="#8B8580" FontSize="12" Margin="0,8,0,0"/>
+    </StackPanel>
+    <StackPanel Grid.Row="3">
+      <Border Height="1" Background="#E5E0DA" Margin="0,0,0,16"/>
+      <DockPanel>
+        <Button x:Name="ChooseDatabaseButton" DockPanel.Dock="Right" Content="选择数据库" Click="ChooseDatabaseClicked" Cursor="Hand"
+                BorderThickness="0" Background="Transparent" Foreground="#78716C" Padding="8,3" FontSize="12"/>
+        <TextBlock x:Name="DatabaseText" VerticalAlignment="Center" FontSize="12" Foreground="#8B8580" TextTrimming="CharacterEllipsis"/>
+      </DockPanel>
+    </StackPanel>
+  </Grid>
+</Window>

@@ -13,28 +13,15 @@ import (
 
 const defaultWorkingContextTokens = 16000
 
-// Preview allocation is independent of the model's automatic summary threshold.
-func (a *Agent) workingContextLimit(window int) int {
-	budget := a.cfg.WorkingContextTokens
-	if budget == 0 {
-		budget = defaultWorkingContextTokens
-	}
-	if window < 0 || budget < 0 {
-		return window
-	}
-	return min(window, budget)
-}
-
 // Build a request view without changing the transcript or the UI event log.
-// Large results live on disk; only the two latest tool batches get longer previews.
+// Each projection depends only on the preceding messages, so appending history
+// preserves the already sent prefix for the provider's prompt cache.
 func (a *Agent) contextMessages() ([]oaiMessage, error) {
 	a.mu.Lock()
 	messages := append([]oaiMessage(nil), a.convo...)
 	a.mu.Unlock()
-	var batches []int
 	for i, msg := range messages {
 		if len(msg.ToolCalls) > 0 {
-			batches = append(batches, i)
 			// Only the request copy is changed. Execution and the saved raw
 			// transcript retain the exact write arguments returned by the model.
 			messages[i].ToolCalls = append([]toolCall(nil), msg.ToolCalls...)
@@ -64,38 +51,30 @@ func (a *Agent) contextMessages() ([]oaiMessage, error) {
 			}
 		}
 	}
-	recent := len(messages)
-	if len(batches) > 0 {
-		recent = batches[max(0, len(batches)-2)]
-	}
-	var recentCount, olderCount int
-	for i, msg := range messages {
-		if msg.Role == "tool" && msg.Content != nil {
-			if i > recent {
-				recentCount++
-			} else {
-				olderCount++
-			}
-		}
-	}
-	recentBudget, olderBudget := 1200, 512
-	pool := a.workingContextLimit(max(defaultWorkingContextTokens, a.cfg.ContextTokens, a.modelContext.InputLimit()))
-	if pool > 0 && a.cfg.WorkingContextTokens >= 0 {
-		recentBudget = min(recentBudget, max(128, pool/(2*max(1, recentCount))))
-		olderBudget = min(olderBudget, max(128, (pool-recentBudget*recentCount)/max(1, olderCount)))
+	// Do not size previews using the eventual history length, latest batch, or
+	// refreshed model metadata: all would retroactively change earlier messages.
+	pool := a.cfg.WorkingContextTokens
+	if pool == 0 {
+		pool = defaultWorkingContextTokens
 	}
 	seen := make(map[string]string)
-	for i := len(messages) - 1; i >= 0; i-- {
+	for i := range messages {
 		msg := &messages[i]
 		if msg.Role != "tool" || msg.Content == nil {
 			continue
 		}
 		content := *msg.Content
-		budget := olderBudget
-		if i > recent {
-			budget = recentBudget
+		budget := 1200
+		if pool >= 0 {
+			// Leave room for later results, retaining a small preview even
+			// once the allocation is exhausted. This is not a hard token cap.
+			budget = min(budget, max(128, pool/2))
 		}
-		if estimateTextTokens(content) <= budget {
+		tokens := estimateTextTokens(content)
+		if tokens <= budget {
+			if pool >= 0 {
+				pool = max(0, pool-tokens)
+			}
 			continue
 		}
 		id, err := a.tools.archiveResult(content)
@@ -103,15 +82,18 @@ func (a *Agent) contextMessages() ([]oaiMessage, error) {
 			return nil, fmt.Errorf("保存工具结果失败，原始上下文已保留: %w", err)
 		}
 		header := fmt.Sprintf("[Tool result archived: %s; %d bytes; read_tool_result(result_id, offset) for full text.]\n", id, len(content))
-		if later, ok := seen[id]; ok {
-			msg.Content = strPtr(header + "Identical to the later tool result " + later + ".")
-			continue
+		if earlier, ok := seen[id]; ok {
+			msg.Content = strPtr(header + "Identical to the earlier tool result " + earlier + ".")
+		} else {
+			seen[id] = msg.ToolCallID
+			previewBudget := max(32, budget-estimateTextTokens(header)-32)
+			head, rest := takeTokenPrefix(content, previewBudget*2/3)
+			tail := takeTokenSuffix(rest, previewBudget/3)
+			msg.Content = strPtr(header + head + "\n…[middle omitted; retrieve archived result for details]…\n" + tail)
 		}
-		seen[id] = msg.ToolCallID
-		previewBudget := max(32, budget-estimateTextTokens(header)-32)
-		head, rest := takeTokenPrefix(content, previewBudget*2/3)
-		tail := takeTokenSuffix(rest, previewBudget/3)
-		msg.Content = strPtr(header + head + "\n…[middle omitted; retrieve archived result for details]…\n" + tail)
+		if pool >= 0 {
+			pool = max(0, pool-estimateTextTokens(*msg.Content))
+		}
 	}
 	return messages, nil
 }

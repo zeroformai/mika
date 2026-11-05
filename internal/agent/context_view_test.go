@@ -14,6 +14,98 @@ import (
 	"unicode/utf8"
 )
 
+func TestContextViewKeepsSentPrefixWhileHistoryGrows(t *testing.T) {
+	for _, budget := range []int{0, 1024, -1} {
+		t.Run(fmt.Sprint(budget), func(t *testing.T) {
+			ag := testAgent(t, "unused", 2)
+			ag.cfg.WorkingContextTokens = budget
+			ag.cfg.ContextTokens = 1000000
+			ag.convo = append(ag.convo, oaiMessage{Role: "user", Content: strPtr("检查结果并继续，保留所有文件。")})
+			var previous []oaiMessage
+			for step := 0; step < 40; step++ {
+				id := fmt.Sprintf("cache_%d", step)
+				// Alternate unique and repeated outputs, including results that
+				// fit the initial preview but exceed a later allocation.
+				output := "START\n" + strings.Repeat("日志👋abc\n", 1200) + "\nEND"
+				if step%3 == 0 {
+					output = fmt.Sprintf("result %d\n", step) + strings.Repeat("x", 900)
+				} else if step%3 == 2 {
+					output = fmt.Sprintf("result %d\n", step) + output
+				}
+				ag.convo = append(ag.convo,
+					oaiMessage{Role: "assistant", ToolCalls: []toolCall{{ID: id, Type: "function", Function: functionCall{Name: "bash", Arguments: `{"command":"test"}`}}}},
+					oaiMessage{Role: "tool", ToolCallID: id, Content: strPtr(output)},
+				)
+				view, err := ag.contextMessages()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(previous) > 0 && !reflect.DeepEqual(view[:len(previous)], previous) {
+					t.Fatalf("step %d rewrote an already sent message, invalidating the cached prefix", step)
+				}
+				checkToolPairs(t, view)
+				previous = view
+			}
+			// A metadata refresh must not silently resize already sent previews.
+			ag.cfg.ContextTokens = 4096
+			ag.modelContext.ContextTokens = 4096
+			view, err := ag.contextMessages()
+			if err != nil || !reflect.DeepEqual(view, previous) {
+				t.Fatalf("refreshing model metadata changed the request prefix: %v", err)
+			}
+			if err := ag.saveLocked(); err != nil {
+				t.Fatal(err)
+			}
+			restored, err := New(ag.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			view, err = restored.contextMessages()
+			if err != nil || !reflect.DeepEqual(view, previous) {
+				t.Fatalf("restoring the task changed its request prefix: %v", err)
+			}
+		})
+	}
+}
+
+func TestCompletionRequestsPreserveToolHistoryPrefix(t *testing.T) {
+	var previous contextRequest
+	var requests int
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		request := readContextRequest(t, r)
+		if requests > 0 {
+			oldJSON, _ := json.Marshal(previous.Messages)
+			prefixJSON, _ := json.Marshal(request.Messages[:len(previous.Messages)])
+			if string(oldJSON) != string(prefixJSON) || string(previous.Tools) != string(request.Tools) {
+				t.Error("outgoing completion rewrote its previously sent prefix or tools")
+			}
+		}
+		checkToolPairs(t, request.Messages)
+		previous = request
+		requests++
+		if requests == 12 {
+			replyContext(w, "done")
+			return
+		}
+		msg := oaiMessage{Role: "assistant", ToolCalls: []toolCall{{
+			ID: fmt.Sprintf("read_%d", requests), Type: "function",
+			Function: functionCall{Name: "read_file", Arguments: `{"path":"log.txt"}`},
+		}}}
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": msg}}})
+	}))
+	defer llm.Close()
+	ag := testAgent(t, llm.URL, 15)
+	ag.cfg.ContextTokens = 1000000
+	ag.cfg.WorkingContextTokens = 1024
+	if err := os.WriteFile(filepath.Join(ag.cfg.Workspace, "log.txt"), []byte(strings.Repeat("日志👋abc\n", 1200)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ag.runTurn(t.Context(), "读取日志并检查结果。")
+	if requests != 12 || !strings.Contains(eventsText(ag.log.After(0)), "done") {
+		t.Fatalf("tool loop did not finish: requests=%d events=%s", requests, eventsText(ag.log.After(0)))
+	}
+}
+
 func TestContextViewArchivesDeduplicatesAndRetrievesAfterRestore(t *testing.T) {
 	ag := testAgent(t, "unused", 2)
 	const latest = "保留用户请求原文以及所有约束"
@@ -38,10 +130,10 @@ func TestContextViewArchivesDeduplicatesAndRetrievesAfterRestore(t *testing.T) {
 	if *view[1].Content != latest || estimateRequest(view) >= estimateRequest(ag.convo)/4 {
 		t.Fatal("context view lost the user request or failed to reduce repeated output")
 	}
-	if !strings.Contains(*view[len(view)-1].Content, "START") || !strings.Contains(*view[len(view)-1].Content, "useful final diagnostic") {
+	if !strings.Contains(*view[3].Content, "START") || !strings.Contains(*view[3].Content, "useful final diagnostic") {
 		t.Fatal("preview lost the beginning or final diagnostic")
 	}
-	if !strings.Contains(*view[3].Content, "Identical to the later tool result") {
+	if !strings.Contains(*view[len(view)-1].Content, "Identical to the earlier tool result call_0") {
 		t.Fatal("repeated long results were not deduplicated")
 	}
 	after, _ := json.Marshal(ag.convo)
@@ -144,14 +236,6 @@ func TestWorkingBudgetDoesNotOverrideModelSummaryThreshold(t *testing.T) {
 	if estimateRequest(ag.convo) < defaultWorkingContextTokens*4/5 || !reflect.DeepEqual(ag.convo[len(ag.convo)-1], latest) {
 		t.Fatal("test must exceed the working budget while preserving the current request")
 	}
-	for _, tc := range []struct{ window, budget, want int }{
-		{4096, 0, 4096}, {1000000, 0, 16000}, {1000000, 24000, 24000}, {32000, -1, 32000}, {-1, 16000, -1},
-	} {
-		ag.cfg.WorkingContextTokens = tc.budget
-		if got := ag.workingContextLimit(tc.window); got != tc.want {
-			t.Errorf("window=%d budget=%d got=%d want=%d", tc.window, tc.budget, got, tc.want)
-		}
-	}
 }
 
 func TestArchiveFailurePreservesOriginalConversation(t *testing.T) {
@@ -170,15 +254,24 @@ func TestArchiveFailurePreservesOriginalConversation(t *testing.T) {
 	}
 }
 
-func TestPreviewBudgetShortensOlderResultsAndRestoreUpdatesPrompt(t *testing.T) {
+func TestPreviewBudgetAllocatesForwardAndRestoreUpdatesPrompt(t *testing.T) {
 	ag := testAgent(t, "unused", 2)
 	seedContext(t, ag, 100, 1500)
 	view, err := ag.contextMessages()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if estimateTextTokens(*view[3].Content) >= 300 || *view[len(view)-1].Content != *ag.convo[len(ag.convo)-1].Content {
-		t.Fatal("preview allocation did not shorten older results while retaining recent results")
+	if *view[3].Content != *ag.convo[3].Content || estimateTextTokens(*view[len(view)-1].Content) >= 300 {
+		t.Fatal("preview allocation did not retain earlier results while bounding later previews")
+	}
+	var previewTokens int
+	for _, msg := range view {
+		if msg.Role == "tool" && msg.Content != nil {
+			previewTokens += estimateTextTokens(*msg.Content)
+		}
+	}
+	if previewTokens > defaultWorkingContextTokens+100*160 {
+		t.Fatalf("stable previews exceeded allocation plus minimum previews: %d", previewTokens)
 	}
 	ag.cfg.WorkingContextTokens = -1
 	view, err = ag.contextMessages()

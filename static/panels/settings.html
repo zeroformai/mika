@@ -1,0 +1,117 @@
+  <dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-title">
+    <div class="settings-sidebar">
+      <h2 id="settings-title">设置</h2>
+      <button id="settings-back" class="settings-back" type="button" autofocus>
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m15 3-9 9 9 9"/></svg>
+        返回首页
+      </button>
+      <div class="settings-nav" role="tablist" aria-label="设置分类" aria-orientation="vertical">
+        <button id="settings-general-tab" class="settings-tab" type="button" role="tab" aria-selected="true" aria-controls="settings-general" tabindex="0">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m7 3-5 9 5 9h10l5-9-5-9Z"/><circle cx="12" cy="12" r="3.5"/></svg>
+          常规
+        </button>
+        <button id="settings-account-tab" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-account" tabindex="-1">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="7" r="5"/><path d="M3 22v-2a9 9 0 0 1 18 0v2"/></svg>
+          账号
+        </button>
+        <button id="settings-connections-tab" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-connections" tabindex="-1">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m10 13 4-4m-6 7-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m2 1 1-1a4 4 0 0 1 6 6l-4 4a4 4 0 0 1-6 0"/></svg>
+          连接
+        </button>
+        <button id="settings-usage-tab" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-usage" tabindex="-1">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 20h16M6 16v-5m6 5V4m6 12V8"/></svg>
+          使用情况
+        </button>
+      </div>
+    </div>
+    <section id="settings-general" class="settings-content" role="tabpanel" aria-labelledby="settings-general-tab" tabindex="0">
+      <h3>常规</h3>
+      <div class="settings-rows">
+        <div class="settings-row">
+          <div class="settings-copy"><label id="settings-notify-label" for="settings-notify">完成通知</label><p id="settings-notify-description">任务在后台完成时，发送浏览器通知</p></div>
+          <input id="settings-notify" class="settings-switch" type="checkbox" role="switch" aria-labelledby="settings-notify-label" aria-describedby="settings-notify-description">
+        </div>
+        <div class="settings-row">
+          <div class="settings-copy"><label for="settings-enter">按 Enter 发送</label><p id="settings-enter-description">开启后按 Enter 发送，Shift + Enter 换行；关闭后按 Ctrl / ⌘ + Enter 发送</p></div>
+          <input id="settings-enter" class="settings-switch" type="checkbox" role="switch" aria-describedby="settings-enter-description" checked>
+        </div>
+        <div class="settings-row">
+          <div class="settings-copy"><label for="settings-examples">显示首页示例</label><p id="settings-examples-description">在首页展示示例任务，帮助你开始新的对话</p></div>
+          <input id="settings-examples" class="settings-switch" type="checkbox" role="switch" aria-describedby="settings-examples-description" checked>
+        </div>
+      </div>
+      <p id="settings-status" class="settings-status" role="status" aria-live="polite"></p>
+    </section>
+    <section id="settings-account" class="settings-content" role="tabpanel" aria-labelledby="settings-account-tab" tabindex="0" hidden>
+      <h3>账号</h3>
+      <div class="settings-rows">
+        <div class="settings-row"><div class="settings-copy"><span class="settings-label">用户名</span><p id="settings-account-name"></p></div><button id="settings-profile-edit" class="btn btn-secondary" type="button" aria-haspopup="dialog" aria-controls="settings-profile-dialog">编辑</button></div>
+        <div class="settings-row"><div class="settings-copy"><span class="settings-label">邮箱</span><p id="settings-account-email"></p></div></div>
+        <div class="settings-row"><div class="settings-copy"><span class="settings-label">密码</span><p>验证原密码后，设置新的登录密码</p></div><button id="settings-password-edit" class="btn btn-secondary" type="button" aria-haspopup="dialog" aria-controls="settings-password-dialog">修改密码</button></div>
+        <div class="settings-row">
+          <div class="settings-copy"><label for="settings-login-email-verification">在每次登录时通过邮箱验证身份</label><p id="settings-login-email-description">开启后，登录时需要输入邮箱验证码。更改后从下次登录起生效。</p></div>
+          <input id="settings-login-email-verification" class="settings-switch" type="checkbox" role="switch" aria-describedby="settings-login-email-description" checked>
+        </div>
+        <div class="settings-row"><div class="settings-copy"><span class="settings-label">退出登录</span><p>退出当前账号，下次使用时需要重新登录</p></div><button id="settings-logout" class="btn btn-secondary" type="button">退出登录</button></div>
+      </div>
+      <div class="settings-legal"><a href="/terms">用户协议</a><a href="/privacy">隐私政策</a></div>
+      <p id="settings-account-status" class="settings-status" role="status" aria-live="polite"></p>
+    </section>
+    <section id="settings-connections" class="settings-content" role="tabpanel" aria-labelledby="settings-connections-tab" tabindex="0" hidden>
+      <h3>连接</h3>
+      <p class="usage-description">连接你自己的账号，让任务访问你授权的内容。</p>
+      <div class="settings-row">
+        <div class="settings-copy"><span class="settings-label">GitHub</span><p id="github-account">正在读取连接状态…</p></div>
+        <button id="github-refresh" class="btn btn-secondary" type="button">刷新</button>
+      </div>
+      <div class="github-actions">
+        <button id="github-connect" class="btn btn-primary" type="button" disabled>连接 GitHub</button>
+        <button id="github-disconnect" class="btn btn-secondary" type="button" hidden>断开连接</button>
+      </div>
+      <p id="github-description" class="settings-status">连接仅用于你自己的 Mika 账号。连接后新建任务，或恢复已有任务，即可使用。</p>
+      <p id="github-status" class="settings-status" role="status" aria-live="polite"></p>
+    </section>
+    <section id="settings-usage" class="settings-content" role="tabpanel" aria-labelledby="settings-usage-tab" tabindex="0" hidden>
+      <h3>使用情况</h3>
+      <div class="usage-heading"><h4>套餐限额</h4><button id="usage-refresh" class="btn btn-secondary" type="button">刷新</button></div>
+      <p id="usage-description" class="usage-description">Pro 和 Ultra 任务共享当前账号的使用额度；Lite 不消耗额度。</p>
+      <div id="usage-limits" class="usage-limits" aria-busy="true" hidden>
+        <div class="usage-window">
+          <h5 id="usage-five-hour-label">5 小时限额</h5>
+          <div class="usage-meta"><span id="usage-five-hour-reset"></span><span id="usage-five-hour-remaining"></span></div>
+          <progress id="usage-five-hour-bar" max="100" value="0" aria-labelledby="usage-five-hour-label" aria-describedby="usage-five-hour-reset usage-five-hour-remaining"></progress>
+        </div>
+        <div class="usage-window">
+          <h5 id="usage-weekly-label">每周总限额</h5>
+          <div class="usage-meta"><span id="usage-weekly-reset"></span><span id="usage-weekly-remaining"></span></div>
+          <progress id="usage-weekly-bar" max="100" value="0" aria-labelledby="usage-weekly-label" aria-describedby="usage-weekly-reset usage-weekly-remaining"></progress>
+        </div>
+      </div>
+      <p class="settings-status">用量以模型返回结果为准，缺失时估算。</p>
+      <p id="usage-status" class="settings-status" role="status" aria-live="polite"></p>
+    </section>
+  </dialog>
+  <dialog id="settings-profile-dialog" class="settings-profile-dialog" aria-labelledby="settings-profile-title" aria-describedby="settings-username-description">
+    <h2 id="settings-profile-title">修改用户名</h2>
+    <p id="settings-username-description">1–32 个字符，新用户名不能包含中文，支持其他语言文字和表情。旧中文用户名可保留原样。不能含不可见字符、危险符号、冒充官方的名称或辱骂、色情等违规内容。</p>
+    <form id="settings-profile-form">
+      <label class="visually-hidden" for="settings-username">用户名</label>
+      <input id="settings-username" class="settings-username" name="username" type="text" autocomplete="nickname" placeholder="输入用户名" required aria-describedby="settings-username-description settings-profile-status" autofocus>
+      <p id="settings-profile-status" class="settings-status" role="status" aria-live="polite"></p>
+      <div class="settings-profile-actions"><button id="settings-profile-cancel" class="btn btn-secondary" type="button">取消</button><button id="settings-profile-save" class="btn btn-primary" type="submit">保存</button></div>
+    </form>
+  </dialog>
+  <dialog id="settings-password-dialog" class="settings-profile-dialog" aria-labelledby="settings-password-title" aria-describedby="settings-password-description">
+    <h2 id="settings-password-title">修改密码</h2>
+    <p id="settings-password-description">新密码至少 8 个字符，需同时包含英文字母和数字。</p>
+    <form id="settings-password-form">
+      <label class="settings-password-label" for="settings-password-current">原密码</label>
+      <input id="settings-password-current" class="settings-username" name="current_password" type="password" autocomplete="current-password" placeholder="输入原密码" required autofocus>
+      <label class="settings-password-label" for="settings-password-new">新密码</label>
+      <input id="settings-password-new" class="settings-username" name="new_password" type="password" autocomplete="new-password" placeholder="至少 8 个字符，包含字母和数字" required aria-describedby="settings-password-description">
+      <label class="settings-password-label" for="settings-password-confirm">确认新密码</label>
+      <input id="settings-password-confirm" class="settings-username" name="confirm_password" type="password" autocomplete="new-password" placeholder="再次输入新密码" required>
+      <p id="settings-password-status" class="settings-status" role="status" aria-live="polite"></p>
+      <div class="settings-profile-actions"><button id="settings-password-cancel" class="btn btn-secondary" type="button">取消</button><button id="settings-password-save" class="btn btn-primary" type="submit">保存</button></div>
+    </form>
+  </dialog>

@@ -14,10 +14,14 @@ func (a *Agent) emitQueueLocked() {
 	a.emit(protocol.Event{Type: protocol.TypeQueue, Text: string(data)})
 }
 
-func (a *Agent) enqueue(content, model string) {
+func (a *Agent) enqueue(content, model string, repositories ...string) {
 	a.turnMu.Lock()
 	defer a.turnMu.Unlock()
-	a.queue = append(a.queue, protocol.QueuedMessage{ID: rand.Text(), Content: content, Model: model})
+	message := protocol.QueuedMessage{ID: rand.Text(), Content: content, Model: model}
+	if len(repositories) > 0 {
+		message.Repository = repositories[0]
+	}
+	a.queue = append(a.queue, message)
 	a.emitQueueLocked()
 	a.startNextLocked()
 }
@@ -50,7 +54,7 @@ func (a *Agent) startQueuedTurnLocked() {
 	a.turnCancel = cancel
 	go func() {
 		a.turnModel = message.Model
-		a.runTurn(ctx, message.Content)
+		a.runTurn(ctx, message.Content, message.Repository)
 		cancel()
 		a.turnMu.Lock()
 		defer a.turnMu.Unlock()
@@ -109,7 +113,7 @@ func (a *Agent) applySteering() (bool, error) {
 			i++
 			continue
 		}
-		if err := a.appendInstruction(message.Content); err != nil {
+		if err := a.appendInstruction(message.Content, message.Repository); err != nil {
 			return applied, err
 		}
 		if message.Model != "" {
@@ -118,6 +122,7 @@ func (a *Agent) applySteering() (bool, error) {
 		a.queue = append(a.queue[:i], a.queue[i+1:]...)
 		a.emitQueueLocked()
 		a.emit(protocol.Event{Type: protocol.TypeUser, Text: message.Content})
+		a.toolRecovery = toolRecoveryState{}
 		applied = true
 	}
 	return applied, nil

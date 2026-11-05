@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"mika/internal/mailer"
 	"mika/internal/protocol"
 	"mika/internal/websearch"
 )
@@ -32,16 +33,23 @@ type Server struct {
 	stream        *http.Client
 	models        *http.Client
 	search        *websearch.Client
+	mail          emailSender
 	titleFlight   sync.Map
 	contextFlight sync.Map
 	taskModels    sync.Map
 	authLimits    authLimiter
 	messageLimits messageLimiter
 	captcha       *captchaService
+	githubKeyMu   sync.Mutex
+	githubKey     []byte
+	githubHTTP    *http.Client
 }
 
 // New opens the database and Docker client.
 func New(cfg Config) (*Server, error) {
+	if err := cfg.SMTP.Validate(); err != nil {
+		return nil, err
+	}
 	if err := validateBrowserSecurity(cfg); err != nil {
 		return nil, err
 	}
@@ -60,6 +68,7 @@ func New(cfg Config) (*Server, error) {
 		stream: &http.Client{},
 		models: &http.Client{Timeout: 5 * time.Minute},
 		search: &websearch.Client{Config: cfg.WebSearch},
+		mail:   &mailer.Client{Config: cfg.SMTP},
 	}, nil
 }
 
@@ -89,6 +98,9 @@ func (s *Server) Run() error {
 	proxyMux.HandleFunc("POST /llm/v1/chat/completions", s.proxyChat)
 	proxyMux.HandleFunc("GET /llm/v1/context", s.proxyModelContext)
 	proxyMux.HandleFunc("POST /llm/v1/web-search", s.proxyWebSearch)
+	for _, method := range []string{"POST", "GET", "DELETE"} {
+		proxyMux.HandleFunc(method+" /github/mcp", s.proxyGitHub)
+	}
 	proxy := &http.Server{
 		Addr:              net.JoinHostPort("0.0.0.0", s.cfg.ProxyPort),
 		Handler:           withHeaders(proxyMux),
@@ -128,15 +140,32 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /login", s.loginPost)
 	mux.HandleFunc("GET /register", s.register)
 	mux.HandleFunc("POST /register", s.registerPost)
+	mux.HandleFunc("GET /verify-email", s.verifyEmailPage)
+	mux.HandleFunc("POST /verify-email", s.verifyEmailPost)
+	mux.HandleFunc("POST /verify-email/send", s.sendVerificationEmail)
 	s.captchaRoutes(mux)
 	mux.HandleFunc("POST /logout", s.logout)
 	mux.HandleFunc("GET /api/me", s.requireAPI(s.me))
+	mux.HandleFunc("GET /api/usage", s.requireAPI(s.usage))
+	mux.HandleFunc("GET /api/me/github/repositories", s.requireAPI(s.gitHubRepositories))
+	mux.HandleFunc("GET /api/me/github", s.requireAPI(s.gitHubStatus))
+	mux.HandleFunc("DELETE /api/me/github", s.requireAPI(s.disconnectGitHub))
+	mux.HandleFunc("POST /api/me/github/oauth", s.requireAPI(s.startGitHubOAuth))
+	mux.HandleFunc("GET /auth/github/callback", s.requireAPI(s.gitHubOAuthCallback))
+	mux.HandleFunc("GET /api/username-policy", s.requireAPI(s.usernameRules))
+	mux.HandleFunc("PATCH /api/me", s.requireAPI(s.updateProfile))
+	mux.HandleFunc("PATCH /api/me/security", s.requireAPI(s.updateAccountSecurity))
+	mux.HandleFunc("POST /api/me/password", s.requireAPI(s.changePassword))
+	mux.HandleFunc("POST /api/me/password-reminder/dismiss", s.requireAPI(s.dismissPasswordReminder))
 	mux.HandleFunc("GET /api/health", s.requireAPI(s.health))
 	mux.HandleFunc("GET /api/tasks", s.requireAPI(s.listTasks))
 	mux.HandleFunc("POST /api/tasks", s.requireAPI(s.createTask))
 	mux.HandleFunc("GET /api/tasks/{id}", s.requireAPI(s.getTask))
+	mux.HandleFunc("GET /api/tasks/{id}/history", s.requireAPI(s.history))
+	mux.HandleFunc("PUT /api/tasks/{id}/seen", s.requireAPI(s.markTaskSeen))
 	mux.HandleFunc("DELETE /api/tasks/{id}", s.requireAPI(s.deleteTask))
 	mux.HandleFunc("POST /api/tasks/{id}/messages", s.requireAPI(s.postMessage))
+	mux.HandleFunc("PUT /api/tasks/{id}/repository", s.requireAPI(s.setTaskRepository))
 	mux.HandleFunc("POST /api/tasks/{id}/queue/{message}/steer", s.requireAPI(s.queuedMessage))
 	mux.HandleFunc("DELETE /api/tasks/{id}/queue/{message}", s.requireAPI(s.queuedMessage))
 	mux.HandleFunc("POST /api/tasks/{id}/cancel", s.requireAPI(s.cancelTask))
@@ -152,6 +181,9 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /llm/v1/chat/completions", s.proxyChat)
 	mux.HandleFunc("GET /llm/v1/context", s.proxyModelContext)
 	mux.HandleFunc("POST /llm/v1/web-search", s.proxyWebSearch)
+	for _, method := range []string{"POST", "GET", "DELETE"} {
+		mux.HandleFunc(method+" /github/mcp", s.proxyGitHub)
+	}
 	mux.HandleFunc("GET /{$}", s.requirePage(s.home))
 	mux.Handle("GET /", staticHandler(s.cfg.StaticDir))
 	return withHeaders(s.protectBrowser(mux))
@@ -181,7 +213,12 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "需要登录"})
 		return
 	}
-	tasks, err := s.store.ListByUser(user.ID)
+	mode, err := normalizeTaskMode(r.URL.Query().Get("mode"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	tasks, err := s.store.ListByUserMode(user.ID, mode)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -195,7 +232,10 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Title string `json:"title"`
+		Title      string `json:"title"`
+		Model      string `json:"model"`
+		Mode       string `json:"mode"`
+		Repository string `json:"repository"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
@@ -208,11 +248,36 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "需要登录"})
 		return
 	}
-	task, err := s.store.Insert(user.ID, strings.TrimSpace(body.Title))
+	mode, err := normalizeTaskMode(body.Mode)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	model := strings.TrimSpace(body.Model)
+	if model != "" && !allowedChatModel(model) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不支持的模型"})
+		return
+	}
+	if model == "" {
+		model = s.cfg.OpenAIModel
+	}
+	if !s.allowTokenQuota(w, user.ID, model) {
+		return
+	}
+	if !s.allowCodeMode(w, user.ID, mode) {
+		return
+	}
+	repository, status, err := s.validateRepository(r, mode, body.Repository)
+	if err != nil {
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	task, err := s.store.InsertWithMode(user.ID, strings.TrimSpace(body.Title), mode, repository)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	s.taskModels.Store(task.ID, model)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
 	if err := s.startContainer(ctx, task.ID); err != nil {
@@ -258,6 +323,9 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !s.allowCodeMode(w, task.UserID, task.Mode) {
+		return
+	}
 	var body struct {
 		Content string `json:"content"`
 		Model   string `json:"model"`
@@ -280,7 +348,24 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "容器没有在运行"})
 		return
 	}
-	if !s.allowMessage(w, r, task.UserID) {
+	unlock := s.messageLimits.lock(task.UserID)
+	defer unlock()
+	quotaModel := model
+	if quotaModel == "" {
+		quotaModel = s.taskChatModel(task.ID)
+	}
+	if !s.allowTokenQuota(w, task.UserID, quotaModel) {
+		return
+	}
+	if !s.allowMessage(w, r, task) {
+		return
+	}
+	// A project switch shares this lock; use the repository saved by the last
+	// completed switch rather than the task snapshot read before acquiring it.
+	if updated, err := s.store.Get(task.ID); err == nil {
+		task.Repository = updated.Repository
+	} else {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "无法读取当前项目"})
 		return
 	}
 	if err := s.store.AddMessage(task.ID, "user", content); err != nil {
@@ -478,6 +563,9 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !s.allowCodeMode(w, task.UserID, task.Mode) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
 	if s.rt.Running(ctx, containerRef(task)) {
@@ -494,10 +582,6 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
 func (s *Server) proxyChat(w http.ResponseWriter, r *http.Request) {
 	task, ok := s.modelTask(w, r)
 	if !ok {
-		return
-	}
-	if strings.TrimSpace(s.cfg.OpenAIAPIKey) == "" {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "OPENAI_API_KEY is not set"})
 		return
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
@@ -517,17 +601,34 @@ func (s *Server) proxyChat(w http.ResponseWriter, r *http.Request) {
 		}
 		body = rewritten
 	}
-	upstream, err := http.NewRequestWithContext(r.Context(), http.MethodPost, s.cfg.OpenAIBaseURL+"/chat/completions", bytes.NewReader(body))
+	var payload struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式不正确"})
+		return
+	}
+	provider := s.cfg.forModel(payload.Model)
+	if strings.TrimSpace(provider.OpenAIAPIKey) == "" {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "当前模型尚未配置 API 密钥"})
+		return
+	}
+	upstream, err := http.NewRequestWithContext(r.Context(), http.MethodPost, provider.OpenAIBaseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	upstream.Header.Set("Content-Type", "application/json")
-	upstream.Header.Set("Authorization", "Bearer "+s.cfg.OpenAIAPIKey)
+	upstream.Header.Set("Authorization", "Bearer "+provider.OpenAIAPIKey)
 	upstream.Header.Set("User-Agent", "mika/1.0")
 	upstream.Header.Set(opencodeSessionHeader, task.ID)
-	resp, err := s.models.Do(upstream)
+	resp, err := s.meteredModels(task).Do(upstream)
 	if err != nil {
+		var quotaErr *tokenQuotaError
+		if errors.As(err, &quotaErr) {
+			writeTokenQuotaError(w, quotaErr)
+			return
+		}
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
@@ -576,10 +677,24 @@ func (s *Server) modelTask(w http.ResponseWriter, r *http.Request) (Task, bool) 
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return Task{}, false
 	}
+	if !s.allowCodeMode(w, task.UserID, task.Mode) {
+		return Task{}, false
+	}
 	return task, true
 }
 
 func (s *Server) startContainer(ctx context.Context, id string) error {
+	task, err := s.store.Get(id)
+	if err != nil {
+		return err
+	}
+	githubEnabled, err := s.hasGitHub(task.UserID)
+	if err != nil {
+		return err
+	}
+	if task.Mode == taskModeCode && !githubEnabled {
+		return errors.New("连接至 GitHub 以使用编程")
+	}
 	if err := os.MkdirAll(s.workspace(id), 0o755); err != nil {
 		return err
 	}
@@ -595,6 +710,7 @@ func (s *Server) startContainer(ctx context.Context, id string) error {
 	}
 	started, err := s.rt.Start(ctx, StartSpec{
 		TaskID:               id,
+		Mode:                 task.Mode,
 		Workspace:            s.workspace(id),
 		Token:                token,
 		Model:                s.cfg.OpenAIModel,
@@ -604,6 +720,7 @@ func (s *Server) startContainer(ctx context.Context, id string) error {
 		WorkingContextTokens: s.cfg.WorkingContextTokens,
 		BashTimeoutSec:       s.cfg.BashTimeoutSec,
 		TurnTimeoutSec:       s.cfg.TurnTimeoutSec,
+		GitHubEnabled:        githubEnabled,
 	})
 	if err != nil {
 		_ = s.store.SetStatus(id, "error")
@@ -688,16 +805,13 @@ func (s *Server) task(w http.ResponseWriter, r *http.Request) (Task, bool) {
 }
 
 func (s *Server) detail(ctx context.Context, task Task) map[string]any {
-	events, err := protocol.ReadJSONL(filepath.Join(s.workspace(task.ID), ".mika", "events.jsonl"))
+	page, err := protocol.ReadJSONLPage(filepath.Join(s.workspace(task.ID), ".mika", "events.jsonl"), -1, historyPageTurns)
+	events := page.Events
 	if err != nil {
 		events = nil
 	}
 	if events == nil {
 		events = []protocol.Event{}
-	}
-	messages, err := s.store.Messages(task.ID)
-	if err != nil || messages == nil {
-		messages = []Message{}
 	}
 	busy := busyFrom(events)
 	if task.Status == "running" && task.HostPort > 0 {
@@ -706,10 +820,10 @@ func (s *Server) detail(ctx context.Context, task Task) map[string]any {
 		}
 	}
 	return map[string]any{
-		"task":     s.view(task),
-		"messages": messages,
-		"events":   events,
-		"busy":     busy,
+		"task":           s.view(task),
+		"events":         events,
+		"history_before": page.Before,
+		"busy":           busy,
 	}
 }
 
@@ -739,6 +853,9 @@ func (s *Server) forwardCancel(ctx context.Context, task Task) (int, bool, error
 
 func (s *Server) forwardMessage(ctx context.Context, task Task, content string, models ...string) (int, error) {
 	message := map[string]string{"content": content}
+	if task.Mode == taskModeCode && task.Repository != "" {
+		message["repository"] = task.Repository
+	}
 	if len(models) > 0 {
 		message["model"] = models[0]
 	}
@@ -824,24 +941,47 @@ func (s *Server) replayEvents(w http.ResponseWriter, r *http.Request, id, after 
 	if r.Context().Err() != nil {
 		return
 	}
-	events, _ := protocol.ReadJSONL(filepath.Join(s.workspace(id), ".mika", "events.jsonl"))
 	afterSeq, _ := strconv.ParseInt(after, 10, 64)
+	// Reconnects normally need only the newest page. Keep older history out of
+	// memory unless it actually contains events this client has not seen.
+	var pages [][]protocol.Event
+	before := int64(-1)
+	for r.Context().Err() == nil {
+		page, err := protocol.ReadJSONLPage(filepath.Join(s.workspace(id), ".mika", "events.jsonl"), before, historyPageTurns)
+		if err != nil {
+			break
+		}
+		pages = append(pages, page.Events)
+		caughtUp := false
+		for _, event := range page.Events {
+			if event.Seq <= afterSeq {
+				caughtUp = true
+				break
+			}
+		}
+		if page.Before == "" || caughtUp {
+			break
+		}
+		before, _ = strconv.ParseInt(page.Before, 10, 64)
+	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	flusher, _ := w.(http.Flusher)
 	fmt.Fprintf(w, "retry: 2000\n\n")
-	for _, event := range events {
-		if r.Context().Err() != nil {
-			return
+	for index := len(pages) - 1; index >= 0; index-- {
+		for _, event := range pages[index] {
+			if r.Context().Err() != nil {
+				return
+			}
+			if event.Seq <= afterSeq {
+				continue
+			}
+			encoded, err := json.Marshal(event)
+			if err != nil {
+				continue
+			}
+			fmt.Fprintf(w, "id: %d\ndata: %s\n\n", event.Seq, encoded)
 		}
-		if event.Seq <= afterSeq {
-			continue
-		}
-		encoded, err := json.Marshal(event)
-		if err != nil {
-			continue
-		}
-		fmt.Fprintf(w, "id: %d\ndata: %s\n\n", event.Seq, encoded)
 	}
 	if flusher != nil {
 		flusher.Flush()
@@ -866,24 +1006,30 @@ func (s *Server) workspace(id string) string {
 }
 
 type taskView struct {
-	ID        string `json:"id"`
-	Title     string `json:"title"`
-	TitleAuto bool   `json:"title_auto"`
-	Status    string `json:"status"`
-	CreatedAt string `json:"created_at"`
-	UpdatedAt string `json:"updated_at"`
-	LastSeq   int64  `json:"last_seq"`
-	LastType  string `json:"last_type"`
+	ID         string `json:"id"`
+	Mode       string `json:"mode"`
+	Repository string `json:"repository"`
+	Title      string `json:"title"`
+	TitleAuto  bool   `json:"title_auto"`
+	Status     string `json:"status"`
+	CreatedAt  string `json:"created_at"`
+	UpdatedAt  string `json:"updated_at"`
+	LastSeq    int64  `json:"last_seq"`
+	LastType   string `json:"last_type"`
+	SeenSeq    *int64 `json:"seen_seq"`
 }
 
 func toView(task Task) taskView {
 	return taskView{
-		ID:        task.ID,
-		Title:     task.Title,
-		TitleAuto: task.TitleAuto,
-		Status:    task.Status,
-		CreatedAt: task.CreatedAt,
-		UpdatedAt: task.UpdatedAt,
+		ID:         task.ID,
+		Mode:       task.Mode,
+		Repository: task.Repository,
+		Title:      task.Title,
+		TitleAuto:  task.TitleAuto,
+		Status:     task.Status,
+		CreatedAt:  task.CreatedAt,
+		UpdatedAt:  task.UpdatedAt,
+		SeenSeq:    task.SeenSeq,
 	}
 }
 

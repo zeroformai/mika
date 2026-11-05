@@ -30,6 +30,7 @@ func securityServer(t *testing.T) (*Server, http.Handler) {
 		cfg:   Config{Host: "127.0.0.1", Port: "8765", DataDir: dir, StaticDir: staticDir},
 		store: openTestStore(t),
 		rt:    &Runtime{err: context.Canceled},
+		mail:  &captureMailer{},
 	}
 	return s, s.routes()
 }
@@ -44,6 +45,12 @@ func securityAccount(t *testing.T, s *Server, email, password string) User {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Most security tests exercise an already verified account. Migration and
+	// unverified-session restrictions have their own integration tests.
+	if _, err := s.store.db.Exec(`UPDATE users SET email_verified_at = ? WHERE id = ?`, now(), user.ID); err != nil {
+		t.Fatal(err)
+	}
+	user.EmailVerifiedAt = now()
 	return user
 }
 
@@ -69,7 +76,7 @@ func TestLegacyIdentityCannotBeClaimedByRegistration(t *testing.T) {
 	if err := s.store.CreateSession(legacy.ID, sessionKey(strings.Repeat("a", 64)), time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	rec := postForm(handler, "/register", url.Values{"email": {"legacy@example.com"}, "password": {"attacker-password"}})
+	rec := postForm(handler, "/register", url.Values{"email": {"legacy@example.com"}, "password": {"attacker-password1"}, "confirm_password": {"attacker-password1"}})
 	if rec.Code != http.StatusConflict || cookieNamed(rec, sessionCookieName) != nil {
 		t.Fatalf("legacy claim: %d %s", rec.Code, rec.Body.String())
 	}
@@ -203,6 +210,9 @@ func TestAllMutationRoutesRejectCrossOrigin(t *testing.T) {
 		t.Fatal(err)
 	}
 	paths := []struct{ method, path string }{
+		{"POST", "/api/me/password-reminder/dismiss"},
+		{"POST", "/api/me/password"},
+		{"PATCH", "/api/me"},
 		{"POST", "/login"}, {"POST", "/register"}, {"POST", "/logout"}, {"POST", "/api/tasks"},
 		{"PATCH", "/api/tasks/" + task.ID}, {"DELETE", "/api/tasks/" + task.ID},
 	}
@@ -280,13 +290,13 @@ func TestHostValidationAndPublicOriginCookies(t *testing.T) {
 	}
 	s.cfg.Host = "0.0.0.0"
 	s.cfg.PublicOrigin = "https://mika.example"
-	req := httptest.NewRequest(http.MethodPost, "http://mika.example/register", strings.NewReader("email=a%40example.com&password=valid-password"))
+	req := httptest.NewRequest(http.MethodPost, "http://mika.example/register", strings.NewReader("email=a%40example.com&password=valid-password1&confirm_password=valid-password1"))
 	req.Header.Set("Origin", "https://mika.example")
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec := request(handler, req)
-	cookie := cookieNamed(rec, sessionCookieName)
+	cookie := cookieNamed(rec, emailChallengeCookie)
 	if rec.Code != http.StatusSeeOther || cookie == nil || !cookie.Secure {
-		t.Fatalf("public HTTPS login cookie: %d %#v", rec.Code, cookie)
+		t.Fatalf("public HTTPS verification cookie: %d %#v", rec.Code, cookie)
 	}
 	spoof := httptest.NewRequest(http.MethodGet, "http://evil.example/login", nil)
 	spoof.Header.Set("X-Forwarded-Host", "mika.example")
@@ -424,7 +434,7 @@ func TestHTTPAuthThrottlingIgnoresForwardedIP(t *testing.T) {
 		release()
 	}
 	for _, path := range []string{"/login", "/register"} {
-		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader("email=new%40example.com&password=valid-password"))
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader("email=new%40example.com&password=valid-password1&confirm_password=valid-password1"))
 		req.RemoteAddr = "192.0.2.1:12345"
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		req.Header.Set("X-Forwarded-For", "203.0.113.1")
