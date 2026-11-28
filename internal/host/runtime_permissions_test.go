@@ -10,13 +10,22 @@ import (
 	"strings"
 	"testing"
 
+	"mika/internal/protocol"
+
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 )
 
 func TestRuntimeAppliesPermissionsOnlyToCodingTasks(t *testing.T) {
-	for _, mode := range []string{"", taskModeWork, taskModeCode, "unknown"} {
-		t.Run("mode="+mode, func(t *testing.T) {
+	for _, test := range []struct {
+		mode      string
+		resources *protocol.SubagentResources
+	}{
+		{mode: ""}, {mode: taskModeWork}, {mode: taskModeCode}, {mode: "unknown"},
+		{mode: taskModeWork, resources: &protocol.SubagentResources{CPU: 2, MemoryMiB: 2048}},
+	} {
+		mode := test.mode
+		t.Run(fmt.Sprintf("mode=%s/child=%t", mode, test.resources != nil), func(t *testing.T) {
 			health := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Authorization") != "Bearer task-token" {
 					t.Error("missing task authentication")
@@ -59,7 +68,7 @@ func TestRuntimeAppliesPermissionsOnlyToCodingTasks(t *testing.T) {
 			defer cli.Close()
 			rt := &Runtime{cli: cli, cfg: Config{Root: t.TempDir()}, build: make(chan struct{}, 1)}
 			workspace := t.TempDir()
-			if _, err := rt.Start(t.Context(), StartSpec{TaskID: "task", Mode: mode, Workspace: workspace, Token: "task-token"}); err != nil {
+			if _, err := rt.Start(t.Context(), StartSpec{TaskID: "task", Mode: mode, Workspace: workspace, Token: "task-token", Resources: test.resources}); err != nil {
 				t.Fatal(err)
 			}
 			coding := mode == taskModeCode
@@ -73,11 +82,18 @@ func TestRuntimeAppliesPermissionsOnlyToCodingTasks(t *testing.T) {
 			if hc.Privileged || !reflect.DeepEqual(hc.CapDrop, []string{"ALL"}) || !reflect.DeepEqual(hc.SecurityOpt, []string{"no-new-privileges:true"}) {
 				t.Fatal("task isolation was relaxed")
 			}
-			if !reflect.DeepEqual(hc.Binds, []string{workspace + ":/workspace"}) || hc.Memory != 512<<20 || hc.NanoCPUs != 500_000_000 {
+			memory, cpu := int64(512<<20), int64(500_000_000)
+			if test.resources != nil {
+				memory, cpu = 2048<<20, 2_000_000_000
+			}
+			if !reflect.DeepEqual(hc.Binds, []string{workspace + ":/workspace"}) || hc.Memory != memory || hc.MemorySwap != memory || hc.NanoCPUs != cpu {
 				t.Fatal("task gained additional host access or resource limits changed")
 			}
 			if !strings.Contains(strings.Join(created.Env, "\n"), "MIKA_TASK_MODE="+mode+"\n") {
 				t.Fatal("agent was not told its task mode")
+			}
+			if !strings.Contains(strings.Join(created.Env, "\n"), fmt.Sprintf("MIKA_CAN_DELEGATE=%t\n", test.resources == nil)) {
+				t.Fatal("agent received incorrect delegation setting")
 			}
 		})
 	}

@@ -29,6 +29,7 @@ const defaultTurnTimeout = 2 * time.Hour
 type Config struct {
 	MCP                  mcpclient.Config
 	Mode                 string
+	CanDelegate          bool
 	Workspace            string
 	LLMBase              string
 	LLMToken             string

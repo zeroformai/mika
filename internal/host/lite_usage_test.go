@@ -74,19 +74,27 @@ func TestLiteMessageAndCreationWithExhaustedQuota(t *testing.T) {
 	if rec := post(""); rec.Code != 202 {
 		t.Fatalf("saved Lite model blocked: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := post(modelUltra); rec.Code != 429 {
-		t.Fatalf("switching to Ultra bypassed exhaustion: %d %s", rec.Code, rec.Body.String())
+	if rec := post(modelUltra); rec.Code != http.StatusForbidden {
+		t.Fatalf("ordinary account reached Ultra: %d %s", rec.Code, rec.Body.String())
 	}
-	req := httptest.NewRequest("POST", "/api/tasks", strings.NewReader(`{"model":"`+modelLite+`"}`))
-	req.AddCookie(f.session)
-	rec := request(f.handler, req)
-	// The fixture intentionally has no Docker runtime. Reaching its 503 proves
-	// quota admission succeeded, and the returned task retains the Lite choice.
+	if rec := post(retiredModelAstra); rec.Code != http.StatusBadRequest {
+		t.Fatalf("retired Astra message returned %d %s", rec.Code, rec.Body.String())
+	}
+	create := func(model string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/api/tasks", strings.NewReader(`{"model":"`+model+`"}`))
+		req.AddCookie(f.session)
+		return request(f.handler, req)
+	}
+	if rec := create(retiredModelAstra); rec.Code != http.StatusBadRequest {
+		t.Fatalf("retired Astra task creation returned %d %s", rec.Code, rec.Body.String())
+	}
+	rec := create(modelLite)
+	// Reaching the Docker fixture's 503 proves quota admission succeeded.
 	var result struct{ Task Task }
 	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || rec.Code != 503 || result.Task.ID == "" {
 		t.Fatalf("Lite creation blocked before runtime: %d %s", rec.Code, rec.Body.String())
 	}
-	if f.s.taskChatModel(result.Task.ID) != modelLite {
+	if f.s.taskChatModel(result.Task.ID, false) != modelLite {
 		t.Fatal("new task lost the selected model")
 	}
 }
@@ -101,10 +109,9 @@ func TestLiteAutomaticTitleDoesNotChargeDefaultPro(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct{ Model string }
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model != modelLite {
-			t.Errorf("Lite title used another model: %+v %v", body, err)
+			t.Errorf("title used another model: %+v %v", body, err)
 		}
-		// Missing usage must also remain free.
-		io.WriteString(w, `{"choices":[{"message":{"content":"Free title"}}]}`)
+		io.WriteString(w, `{"choices":[{"message":{"content":"Chat title"}}]}`)
 	}))
 	defer upstream.Close()
 	s.models = upstream.Client()
@@ -118,13 +125,13 @@ func TestLiteAutomaticTitleDoesNotChargeDefaultPro(t *testing.T) {
 		t.Fatal(err)
 	}
 	title, err := s.summarizeConversationTitle(t.Context(), task.ID)
-	if err != nil || title != "Free title" {
+	if err != nil || title != "Chat title" {
 		t.Fatalf("title: %q %v", title, err)
 	}
 	u, _ := s.tokenUsage("owner")
 	for _, w := range u.Windows {
 		if w.Used != 0 || w.Reserved != 0 || w.ResetsAt != nil {
-			t.Fatalf("Lite title consumed allowance: %+v", u)
+			t.Fatalf("Lite title consumed quota: %+v", w)
 		}
 	}
 }

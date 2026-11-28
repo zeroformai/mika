@@ -6,7 +6,7 @@ import vm from "node:vm";
 const source = fs.readFileSync(new URL("../static/app.js", import.meta.url), "utf8");
 const extract = (name, next) => source.slice(source.indexOf(`function ${name}(`), source.indexOf(`function ${next}(`));
 const state = { events: [], pendingUser: "", stopping: false };
-const context = vm.createContext({ state, fileTouched: () => "", needsWait: () => false });
+const context = vm.createContext({ state, fileTouched: () => "", needsWait: () => false, isDesktopWork: () => false });
 vm.runInContext(extract("conversationItems", "coarseAction") + extract("agentWorkingStatus", "stopWaitCarousel"), context);
 const items = () => vm.runInContext("conversationItems()", context);
 

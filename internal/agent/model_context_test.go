@@ -146,7 +146,7 @@ func TestContextWindowFollowsTurnModelAndRejectsOldCache(t *testing.T) {
 	defer upstream.Close()
 	ag := testAgent(t, upstream.URL, 1)
 	ag.cfg.ContextTokens = 0
-	for _, model := range []string{"stub", "gpt-6.1-sol", "stub"} {
+	for _, model := range []string{"stub", "gpt-6.2-sol", "stub"} {
 		ag.turnModel = model
 		window, err := ag.contextWindow(t.Context())
 		want := 1_000_000
@@ -161,7 +161,7 @@ func TestContextWindowFollowsTurnModelAndRejectsOldCache(t *testing.T) {
 		t.Fatalf("model switch reused stale context: calls=%d", calls)
 	}
 	fail = true
-	ag.turnModel = "gpt-6.1-sol"
+	ag.turnModel = "gpt-6.2-sol"
 	if _, err := ag.contextWindow(t.Context()); err == nil {
 		t.Fatal("metadata failure reused another model's window")
 	}

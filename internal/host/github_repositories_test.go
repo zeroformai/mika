@@ -123,7 +123,7 @@ func TestGitHubRepositoryContextAndBusySwitch(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Error(err)
 		}
-		if body["content"] != "修复登录" || body["repository"] != "alice/private" || body["model"] != "gpt-6.1-sol" {
+		if body["content"] != "修复登录" || body["repository"] != "alice/private" || body["model"] != "gpt-6.2-sol" {
 			t.Errorf("context not forwarded: %+v", body)
 		}
 		w.WriteHeader(202)
@@ -132,7 +132,7 @@ func TestGitHubRepositoryContextAndBusySwitch(t *testing.T) {
 	s.quick = agent.Client()
 	port, _ := strconv.Atoi(strings.Split(strings.TrimPrefix(agent.URL, "http://"), ":")[1])
 	task.HostPort = port
-	code, err := s.forwardMessage(context.Background(), task, "修复登录", "gpt-6.1-sol")
+	code, err := s.forwardMessage(context.Background(), task, "修复登录", "gpt-6.2-sol")
 	if err != nil || code != 202 {
 		t.Fatalf("forward %d %v", code, err)
 	}

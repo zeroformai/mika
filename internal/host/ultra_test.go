@@ -15,17 +15,17 @@ import (
 func TestUltraQuotaBoundaryMixedUsageAndReset(t *testing.T) {
 	store := openTestStore(t)
 	seedUser(t, store, "owner")
-	s := &Server{store: store, cfg: Config{WeeklyTokenLimit: 104}}
+	s := &Server{store: store, cfg: Config{WeeklyTokenLimit: 108}}
 	if _, err := store.db.Exec(`INSERT INTO account_short_token_usage(user_id, resets_at) VALUES ('owner', ?)`, time.Now().Add(time.Hour).Unix()); err != nil {
 		t.Fatal(err)
 	}
 	id, output, err := s.reserveTokens("owner", modelUltra, 2, 100)
-	if err != nil || output != 3 {
+	if err != nil || output != 11 {
 		t.Fatalf("Ultra output boundary: %d %v", output, err)
 	}
 	u, err := s.tokenUsage("owner")
-	if err != nil || u.Windows[0].Reserved != 25 || u.Windows[1].Reserved != 25 {
-		t.Fatalf("5x reservation: %+v %v", u, err)
+	if err != nil || u.Windows[0].Reserved != 26 || u.Windows[1].Reserved != 26 {
+		t.Fatalf("2x reservation: %+v %v", u, err)
 	}
 	if _, _, err := s.reserveTokens("owner", modelUltra, 0, 1); err == nil {
 		t.Fatal("Ultra bypassed the remaining one unit")
@@ -43,7 +43,7 @@ func TestUltraQuotaBoundaryMixedUsageAndReset(t *testing.T) {
 		}
 	}
 	u, _ = s.tokenUsage("owner")
-	if u.Windows[0].Used != 18 || u.Windows[1].Used != 18 {
+	if u.Windows[0].Used != 9 || u.Windows[1].Used != 9 {
 		t.Fatalf("mixed model accounting: %+v", u)
 	}
 	var total, pro, ultra int64
@@ -71,7 +71,7 @@ func TestUltraQuotaBoundaryMixedUsageAndReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	u, _ = s.tokenUsage("owner")
-	if u.Windows[0].Used != 25 || u.Windows[1].Used != 2 {
+	if u.Windows[0].Used != 13 || u.Windows[1].Used != 2 {
 		t.Fatalf("late Ultra settlement crossed reset: %+v", u)
 	}
 }
@@ -120,7 +120,7 @@ func TestUltraMigrationPreservesLegacyUsage(t *testing.T) {
 		t.Fatal(err)
 	}
 	u, err := s.tokenUsage("owner")
-	if err != nil || u.Windows[0].Used != 156 || u.Windows[0].ResetsAt.Unix() != reset || u.Windows[1].Used != 50 {
+	if err != nil || u.Windows[0].Used != 126 || u.Windows[0].ResetsAt.Unix() != reset || u.Windows[1].Used != 20 {
 		t.Fatalf("migrated counters: %+v %v", u, err)
 	}
 	if err := store.Close(); err != nil {
@@ -132,8 +132,90 @@ func TestUltraMigrationPreservesLegacyUsage(t *testing.T) {
 	}
 	s.store = store
 	u, err = s.tokenUsage("owner")
-	if err != nil || u.Windows[0].Used != 156 || u.Windows[1].Used != 50 {
+	if err != nil || u.Windows[0].Used != 126 || u.Windows[1].Used != 20 {
 		t.Fatalf("Ultra usage lost on reopen: %+v %v", u, err)
+	}
+}
+
+func TestUltraTwoXPreservesLegacyRatesAcrossRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		mode                  string
+		code                  int
+		discount, extra, used int64
+		reserved              int64
+	}{
+		{"work", taskModeWork, 0, 0, 0, 20, 8},
+		{"half-price-code", taskModeCode, 1, 40, 0, 10, 2},
+		{"quarter-price-code", taskModeCode, 2, 40, 40, 5, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "ultra-pricing.sqlite")
+			store, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			seedUser(t, store, "owner")
+			reset := time.Now().Add(time.Hour).Unix()
+			for _, table := range []string{"account_token_usage", "account_short_token_usage"} {
+				if _, err := store.db.Exec(`INSERT INTO `+table+` (user_id,total_used,ultra_used,code_discount_quarters,code_discount_eighths,resets_at) VALUES ('owner',4,4,?,?,?)`, tc.discount, tc.extra, reset); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := store.db.Exec(`INSERT INTO token_reservations(id,user_id,tokens,pro,ultra,code,resets_at,expires_at) VALUES ('old','owner',4,0,1,?,?,?)`, tc.code, reset, reset); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.db.Exec(`INSERT INTO short_token_reservations VALUES ('old',?)`, reset); err != nil {
+				t.Fatal(err)
+			}
+			s := &Server{store: store}
+			id, _, err := s.reserveTokens("owner", modelUltra, 0, 4, tc.mode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			store, err = Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.store = store
+			check := func(used, reserved int64) {
+				t.Helper()
+				u, err := s.tokenUsage("owner")
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, w := range u.Windows {
+					if w.Used != used || w.Reserved != reserved || w.ResetsAt.Unix() != reset {
+						t.Fatalf("price version lost: %+v want used=%d reserved=%d", u, used, reserved)
+					}
+				}
+			}
+			check(tc.used, tc.used+tc.reserved)
+			if err := store.settleTokens("old", 4); err != nil {
+				t.Fatal(err)
+			}
+			check(tc.used*2, tc.reserved)
+			if err := store.settleTokens(id, 4); err != nil {
+				t.Fatal(err)
+			}
+			check(tc.used*2+tc.reserved, 0)
+			// Single-token code calls retain the fractional 0.5x charge in the
+			// shared ledger instead of rounding up on every response.
+			for i := int64(1); i <= 2; i++ {
+				next, _, err := s.reserveTokens("owner", modelUltra, 0, 1, taskModeCode)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := store.settleTokens(next, 1); err != nil {
+					t.Fatal(err)
+				}
+				check(tc.used*2+tc.reserved+1, 0)
+			}
+		})
 	}
 }
 
@@ -181,6 +263,7 @@ func TestUltraProxyRoutesCredentialsAndMetersFinalModel(t *testing.T) {
 			defer ultra.Close()
 			store := openTestStore(t)
 			seedUser(t, store, "owner")
+			setSuperMika(t, store, "owner", true)
 			task, err := store.Insert("owner", "")
 			if err != nil {
 				t.Fatal(err)
@@ -213,7 +296,7 @@ func TestUltraProxyRoutesCredentialsAndMetersFinalModel(t *testing.T) {
 				t.Fatalf("Pro request: %d", rec.Code)
 			}
 			u, err := s.tokenUsage("owner")
-			if err != nil || u.Windows[0].Used != 18 || u.Windows[1].Used != 18 || u.Windows[0].Reserved != 0 || u.Windows[1].Reserved != 0 || mainCalls != 1 || ultraCalls != 2 {
+			if err != nil || len(u.Windows) != 1 || u.Windows[0].Used != 9 || u.Windows[0].Reserved != 0 || mainCalls != 1 || ultraCalls != 2 {
 				t.Fatalf("routing or accounting: %+v calls=%d/%d err=%v", u, mainCalls, ultraCalls, err)
 			}
 		})
@@ -227,7 +310,7 @@ func TestUltraContextUsesOwnProviderAndCache(t *testing.T) {
 		if r.URL.Path != "/v1/models" || r.Header.Get("Authorization") != "Bearer ultra-key" {
 			t.Error("metadata sent to wrong provider")
 		}
-		_, _ = io.WriteString(w, `{"data":[{"id":"gpt-6.1-sol","context_length":12345}]}`)
+		_, _ = io.WriteString(w, `{"data":[{"id":"gpt-6.2-sol","context_length":12345}]}`)
 	}))
 	defer upstream.Close()
 	s := &Server{cfg: Config{DataDir: t.TempDir(), OpenAIModel: modelPro, OpenAIBaseURL: "https://unused.invalid", UltraBaseURL: upstream.URL + "/v1", UltraAPIKey: "ultra-key"}, quick: upstream.Client()}

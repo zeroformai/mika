@@ -38,6 +38,7 @@ var (
 // SessionUser is the signed-in local account.
 type SessionUser struct {
 	ID                        string
+	SuperMika                 bool
 	Email                     string
 	Username                  string
 	FirstName                 string
@@ -156,6 +157,11 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	}
 	http.SetCookie(w, s.authCookie(r, sessionCookieName, "", -time.Second))
 	http.SetCookie(w, s.authCookie(r, emailChallengeCookie, "", -time.Second))
+	if s.casdoor != nil {
+		s.setCasdoorCookie(w, r, "", -time.Second)
+		s.casdoor.finishLogout(w)
+		return
+	}
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 
@@ -167,6 +173,7 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":                        user.ID,
+		"supermika":                 user.SuperMika,
 		"email":                     user.Email,
 		"email_verified":            user.EmailVerified,
 		"login_email_verification":  user.LoginEmailVerification,
@@ -174,6 +181,9 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 		"first_name":                user.FirstName,
 		"last_name":                 user.LastName,
 		"password_upgrade_required": user.PasswordUpgradeRequired,
+		"ultra_only":                s.cfg.UltraOnly,
+		"lite_disabled":             s.cfg.LiteDisabled || s.cfg.UltraOnly,
+		"casdoor_account_url":       s.casdoor.accountURL(),
 	})
 }
 
@@ -354,7 +364,11 @@ func (s *Server) readSession(r *http.Request) (SessionUser, error) {
 	if _, err := hex.DecodeString(cookie.Value); err != nil {
 		return SessionUser{}, errUnauthenticated
 	}
-	user, err := s.store.UserBySession(sessionKey(cookie.Value))
+	issuer := ""
+	if s.casdoor != nil {
+		issuer = s.casdoor.issuer
+	}
+	user, err := s.store.userBySessionIssuer(sessionKey(cookie.Value), issuer)
 	if errors.Is(err, ErrNotFound) {
 		return SessionUser{}, errUnauthenticated
 	}
@@ -363,6 +377,7 @@ func (s *Server) readSession(r *http.Request) (SessionUser, error) {
 	}
 	return SessionUser{
 		ID:                        user.ID,
+		SuperMika:                 user.SuperMika,
 		Email:                     user.Email,
 		Username:                  user.Username,
 		FirstName:                 user.FirstName,
@@ -399,6 +414,10 @@ func (s *Server) startSessionWithPasswordStatus(w http.ResponseWriter, r *http.R
 }
 
 func (s *Server) startSessionWithVerification(w http.ResponseWriter, r *http.Request, userID string, upgradeRequired, verificationRequired bool) error {
+	return s.startSessionForIssuer(w, r, userID, "", upgradeRequired, verificationRequired)
+}
+
+func (s *Server) startSessionForIssuer(w http.ResponseWriter, r *http.Request, userID, issuer string, upgradeRequired, verificationRequired bool) error {
 	token, err := randomHex(32)
 	if err != nil {
 		return err
@@ -408,7 +427,7 @@ func (s *Server) startSessionWithVerification(w http.ResponseWriter, r *http.Req
 	if cookie, err := r.Cookie(sessionCookieName); err == nil {
 		previousHash = sessionKey(cookie.Value)
 	}
-	if err := s.store.replaceSessionWithVerification(userID, sessionKey(token), previousHash, expires, upgradeRequired, verificationRequired); err != nil {
+	if err := s.store.replaceSessionForIssuer(userID, sessionKey(token), previousHash, expires, issuer, upgradeRequired, verificationRequired); err != nil {
 		return err
 	}
 	http.SetCookie(w, s.authCookie(r, sessionCookieName, token, sessionCookieTTL))

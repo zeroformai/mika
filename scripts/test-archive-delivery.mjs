@@ -8,6 +8,7 @@ const extract = (name, next) => source.slice(source.indexOf(`function ${name}(`)
 const state = { currentId: "task-123" };
 const context = vm.createContext({
   state, URL,
+  isDesktopWork: () => false,
   document: { createElement: tag => ({ tag, prepend() {} }) },
   siteIcon: () => ({}),
 });

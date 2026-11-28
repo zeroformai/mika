@@ -70,7 +70,7 @@ func TestCancelTaskReportsOldImage(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	if body.Error != "当前容器还没有停止功能。删除镜像 mika-agent:local 后恢复任务，会重新构建。" {
+	if body.Error != "当前容器还没有停止功能。请停止旧容器后恢复任务。" {
 		t.Fatalf("error = %q", body.Error)
 	}
 }

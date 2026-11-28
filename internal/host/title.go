@@ -206,6 +206,13 @@ func (s *Server) ensureConversationTitle(ctx context.Context, id string) (string
 	return call.title, call.err
 }
 
+func (s *Server) titleModel(id string, superMika bool) string {
+	if s.taskChatModel(id, superMika) == modelLite {
+		return modelLite
+	}
+	return s.cfg.accountDefaultChatModel(superMika)
+}
+
 func (s *Server) summarizeConversationTitle(ctx context.Context, id string) (string, error) {
 	task, err := s.store.Get(id)
 	if err != nil {
@@ -221,18 +228,20 @@ func (s *Server) summarizeConversationTitle(ctx context.Context, id string) (str
 	if !turnSettled(events) {
 		return task.Title, nil
 	}
-	if strings.TrimSpace(s.cfg.OpenAIAPIKey) == "" {
+	member, err := s.store.superMikaMember(task.UserID)
+	if err != nil || (task.Mode == taskModeNami && !member) {
+		return task.Title, err
+	}
+	model := s.titleModel(id, member)
+	provider := s.cfg.forModel(model)
+	if strings.TrimSpace(provider.OpenAIAPIKey) == "" {
 		return task.Title, nil
 	}
 	transcript := titleTranscript(events)
 	if transcript == "" {
 		return task.Title, nil
 	}
-	model := s.cfg.OpenAIModel
-	if s.taskChatModel(id) == modelLite {
-		model = modelLite
-	}
-	title, err := completeTitle(ctx, s.meteredModels(task), s.cfg.OpenAIBaseURL, s.cfg.OpenAIAPIKey, model, id, transcript)
+	title, err := completeTitle(ctx, s.meteredModels(task), provider.OpenAIBaseURL, provider.OpenAIAPIKey, model, id, transcript)
 	if err != nil {
 		return task.Title, err
 	}

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"mika/internal/protocol"
+
 	_ "modernc.org/sqlite"
 )
 
@@ -28,6 +30,7 @@ type User struct {
 	PasswordUpgradeRequired   bool // Status of the session used to load this user.
 	EmailVerifiedAt           string
 	LoginEmailVerification    bool
+	SuperMika                 bool
 	EmailVerificationRequired bool // Pending verification for the loaded session.
 }
 
@@ -46,7 +49,11 @@ type Task struct {
 	CreatedAt   string
 	UpdatedAt   string
 	SeenSeq     *int64 // nil identifies tasks created before account-wide read tracking.
+	ParentID    string
+	Resources   protocol.SubagentResources
 }
+
+const taskFields = `id, user_id, mode, repository, title, title_auto, container_id, host_port, token, status, created_at, updated_at, seen_seq, COALESCE(parent_id, ''), cpu, memory_mib`
 
 // Message is a user message stored for the task record.
 type Message struct {
@@ -238,6 +245,10 @@ func (s *Store) replaceSessionWithPasswordStatus(userID, tokenHash, previousHash
 }
 
 func (s *Store) replaceSessionWithVerification(userID, tokenHash, previousHash string, expires time.Time, upgradeRequired, verificationRequired bool) error {
+	return s.replaceSessionForIssuer(userID, tokenHash, previousHash, expires, "", upgradeRequired, verificationRequired)
+}
+
+func (s *Store) replaceSessionForIssuer(userID, tokenHash, previousHash string, expires time.Time, issuer string, upgradeRequired, verificationRequired bool) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -246,8 +257,8 @@ func (s *Store) replaceSessionWithVerification(userID, tokenHash, previousHash s
 	if _, err := tx.Exec(`DELETE FROM sessions WHERE token_hash = ? OR julianday(expires_at) <= julianday('now')`, previousHash); err != nil {
 		return err
 	}
-	_, err = tx.Exec(`INSERT INTO sessions (token_hash, user_id, expires_at, created_at, password_upgrade_required, email_verification_required) VALUES (?, ?, ?, ?, ?, ?)`,
-		tokenHash, userID, expires.UTC().Format(time.RFC3339Nano), now(), upgradeRequired, verificationRequired)
+	_, err = tx.Exec(`INSERT INTO sessions (token_hash, user_id, expires_at, created_at, password_upgrade_required, email_verification_required, oidc_issuer) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		tokenHash, userID, expires.UTC().Format(time.RFC3339Nano), now(), upgradeRequired, verificationRequired, issuer)
 	if err != nil {
 		return err
 	}
@@ -260,11 +271,24 @@ func (s *Store) DeleteSession(tokenHash string) error {
 }
 
 func (s *Store) UserBySession(tokenHash string) (User, error) {
-	row := s.db.QueryRow(`SELECT u.id, u.email, u.username, u.first_name, u.last_name, u.created_at, u.updated_at, s.expires_at, s.password_upgrade_required, u.email_verified_at, u.login_email_verification, s.email_verification_required
-		FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND u.password_hash != ''`, tokenHash)
+	return s.userBySessionIssuer(tokenHash, "")
+}
+
+const superMikaQuery = `SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND supermika = 1)`
+
+func (s *Store) superMikaMember(userID string) (bool, error) {
+	var member bool
+	err := s.db.QueryRow(superMikaQuery, userID).Scan(&member)
+	return member, err
+}
+
+func (s *Store) userBySessionIssuer(tokenHash, issuer string) (User, error) {
+	row := s.db.QueryRow(`SELECT u.id, u.email, u.username, u.first_name, u.last_name, u.created_at, u.updated_at, s.expires_at, s.password_upgrade_required, u.email_verified_at, u.login_email_verification, s.email_verification_required, u.supermika
+		FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.oidc_issuer = ?
+		AND (s.oidc_issuer <> '' OR u.password_hash <> '')`, tokenHash, issuer)
 	var user User
 	var expires string
-	err := row.Scan(&user.ID, &user.Email, &user.Username, &user.FirstName, &user.LastName, &user.CreatedAt, &user.UpdatedAt, &expires, &user.PasswordUpgradeRequired, &user.EmailVerifiedAt, &user.LoginEmailVerification, &user.EmailVerificationRequired)
+	err := row.Scan(&user.ID, &user.Email, &user.Username, &user.FirstName, &user.LastName, &user.CreatedAt, &user.UpdatedAt, &expires, &user.PasswordUpgradeRequired, &user.EmailVerifiedAt, &user.LoginEmailVerification, &user.EmailVerificationRequired, &user.SuperMika)
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, ErrNotFound
 	}
@@ -299,6 +323,10 @@ func (s *Store) InsertWithMode(userID, title, mode string, repositories ...strin
 	if userID == "" {
 		return Task{}, errors.New("task user is required")
 	}
+	return s.insertTask(userID, title, mode, repository, "", protocol.SubagentResources{})
+}
+
+func (s *Store) insertTask(userID, title, mode, repository, parentID string, resources protocol.SubagentResources) (Task, error) {
 	auto := 1
 	if strings.TrimSpace(title) == "" {
 		title = defaultTitle
@@ -314,8 +342,8 @@ func (s *Store) InsertWithMode(userID, title, mode string, repositories ...strin
 		return Task{}, err
 	}
 	stamp := now()
-	_, err = s.db.Exec(`INSERT INTO tasks (id, user_id, mode, repository, title, title_auto, container_id, host_port, token, status, created_at, updated_at, seen_seq)
-		VALUES (?, ?, ?, ?, ?, ?, '', 0, ?, 'creating', ?, ?, 0)`, id, userID, mode, repository, title, auto, token, stamp, stamp)
+	_, err = s.db.Exec(`INSERT INTO tasks (id, user_id, mode, repository, title, title_auto, token, status, created_at, updated_at, seen_seq, parent_id, cpu, memory_mib)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 'creating', ?, ?, 0, NULLIF(?, ''), ?, ?)`, id, userID, mode, repository, title, auto, token, stamp, stamp, parentID, resources.CPU, resources.MemoryMiB)
 	if err != nil {
 		return Task{}, err
 	}
@@ -323,12 +351,12 @@ func (s *Store) InsertWithMode(userID, title, mode string, repositories ...strin
 }
 
 func (s *Store) List() ([]Task, error) {
-	return s.list(`SELECT id, user_id, mode, repository, title, title_auto, container_id, host_port, token, status, created_at, updated_at, seen_seq
+	return s.list(`SELECT ` + taskFields + `
 		FROM tasks ORDER BY updated_at DESC`)
 }
 
 func (s *Store) ListByUser(userID string) ([]Task, error) {
-	return s.list(`SELECT id, user_id, mode, repository, title, title_auto, container_id, host_port, token, status, created_at, updated_at, seen_seq
+	return s.list(`SELECT `+taskFields+`
 		FROM tasks WHERE user_id = ? ORDER BY updated_at DESC`, userID)
 }
 
@@ -337,8 +365,12 @@ func (s *Store) ListByUserMode(userID, mode string) ([]Task, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.list(`SELECT id, user_id, mode, repository, title, title_auto, container_id, host_port, token, status, created_at, updated_at, seen_seq
-		FROM tasks WHERE user_id = ? AND mode = ? ORDER BY updated_at DESC`, userID, mode)
+	return s.list(`SELECT `+taskFields+`
+		FROM tasks WHERE user_id = ? AND mode = ? AND parent_id IS NULL ORDER BY updated_at DESC`, userID, mode)
+}
+
+func (s *Store) listSubagents(parentID string) ([]Task, error) {
+	return s.list(`SELECT `+taskFields+` FROM tasks WHERE parent_id = ? ORDER BY created_at, id`, parentID)
 }
 
 func (s *Store) list(query string, args ...any) ([]Task, error) {
@@ -359,12 +391,12 @@ func (s *Store) list(query string, args ...any) ([]Task, error) {
 }
 
 func (s *Store) Unowned() ([]Task, error) {
-	return s.list(`SELECT id, user_id, mode, repository, title, title_auto, container_id, host_port, token, status, created_at, updated_at, seen_seq
+	return s.list(`SELECT ` + taskFields + `
 		FROM tasks WHERE user_id = '' OR user_id IS NULL ORDER BY created_at`)
 }
 
 func (s *Store) Get(id string) (Task, error) {
-	row := s.db.QueryRow(`SELECT id, user_id, mode, repository, title, title_auto, container_id, host_port, token, status, created_at, updated_at, seen_seq
+	row := s.db.QueryRow(`SELECT `+taskFields+`
 		FROM tasks WHERE id = ?`, id)
 	task, err := scanTask(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -374,7 +406,7 @@ func (s *Store) Get(id string) (Task, error) {
 }
 
 func (s *Store) TaskByToken(token string) (Task, error) {
-	row := s.db.QueryRow(`SELECT id, user_id, mode, repository, title, title_auto, container_id, host_port, token, status, created_at, updated_at, seen_seq
+	row := s.db.QueryRow(`SELECT `+taskFields+`
 		FROM tasks WHERE token = ?`, token)
 	task, err := scanTask(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -482,7 +514,7 @@ type scanner interface {
 func scanTask(row scanner) (Task, error) {
 	var task Task
 	var titleAuto int
-	err := row.Scan(&task.ID, &task.UserID, &task.Mode, &task.Repository, &task.Title, &titleAuto, &task.ContainerID, &task.HostPort, &task.Token, &task.Status, &task.CreatedAt, &task.UpdatedAt, &task.SeenSeq)
+	err := row.Scan(&task.ID, &task.UserID, &task.Mode, &task.Repository, &task.Title, &titleAuto, &task.ContainerID, &task.HostPort, &task.Token, &task.Status, &task.CreatedAt, &task.UpdatedAt, &task.SeenSeq, &task.ParentID, &task.Resources.CPU, &task.Resources.MemoryMiB)
 	task.TitleAuto = titleAuto != 0
 	return task, err
 }
@@ -502,8 +534,10 @@ func (s *Store) migrate() error {
 		{"account_token_usage", "code_discount_quarters"},
 		{"account_short_token_usage", "code_discount_quarters"},
 		{"token_reservations", "code"},
+		{"token_reservations", "astra_rate_eighths"},
 		{"account_token_usage", "code_discount_eighths"},
 		{"account_short_token_usage", "code_discount_eighths"},
+		{"users", "supermika"},
 	} {
 		table, column := migration.table, migration.column
 		cols, err := s.tableColumns(table)
@@ -566,9 +600,21 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
+	for _, column := range []struct{ name, definition string }{
+		{"parent_id", "TEXT REFERENCES tasks(id) ON DELETE CASCADE"},
+		{"cpu", "REAL NOT NULL DEFAULT 0"},
+		{"memory_mib", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		if !taskCols[column.name] {
+			if _, err := s.db.Exec(`ALTER TABLE tasks ADD COLUMN ` + column.name + ` ` + column.definition); err != nil {
+				return err
+			}
+		}
+	}
 	// Match the account and mode filters and ordering used by the sidebar poll.
 	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_tasks_user_updated ON tasks(user_id, updated_at DESC);
 		CREATE INDEX IF NOT EXISTS idx_tasks_user_mode_updated ON tasks(user_id, mode, updated_at DESC);
+		CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id, created_at) WHERE parent_id IS NOT NULL;
 		DROP INDEX IF EXISTS idx_tasks_user`); err != nil {
 		return err
 	}
@@ -623,6 +669,11 @@ func (s *Store) migrate() error {
 	}
 	if !sessionCols["email_verification_required"] {
 		if _, err := s.db.Exec(`ALTER TABLE sessions ADD COLUMN email_verification_required INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	if !sessionCols["oidc_issuer"] {
+		if _, err := s.db.Exec(`ALTER TABLE sessions ADD COLUMN oidc_issuer TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
 	}
@@ -691,6 +742,16 @@ func sqliteDSN(path string) (string, error) {
 }
 
 const schema = `
+CREATE TABLE IF NOT EXISTS token_activity (
+	id TEXT PRIMARY KEY,
+	user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	model TEXT NOT NULL,
+	mode TEXT NOT NULL,
+	tokens INTEGER NOT NULL CHECK(tokens > 0),
+	estimated INTEGER NOT NULL DEFAULT 0,
+	occurred_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_token_activity_user_time ON token_activity(user_id, occurred_at);
 CREATE TABLE IF NOT EXISTS account_token_usage (
 	user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
 	total_used INTEGER NOT NULL DEFAULT 0,
@@ -707,6 +768,7 @@ CREATE TABLE IF NOT EXISTS token_reservations (
 	pro INTEGER NOT NULL,
 	ultra INTEGER NOT NULL DEFAULT 0,
 	code INTEGER NOT NULL DEFAULT 0,
+	astra_rate_eighths INTEGER NOT NULL DEFAULT 0,
 	resets_at INTEGER NOT NULL,
 	expires_at INTEGER NOT NULL
 );
@@ -734,6 +796,7 @@ CREATE TABLE IF NOT EXISTS users (
 	password_hash TEXT NOT NULL DEFAULT '',
 	email_verified_at TEXT NOT NULL DEFAULT '',
 	login_email_verification INTEGER NOT NULL DEFAULT 1,
+	supermika INTEGER NOT NULL DEFAULT 0,
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
@@ -743,7 +806,21 @@ CREATE TABLE IF NOT EXISTS sessions (
 	expires_at TEXT NOT NULL,
 	password_upgrade_required INTEGER NOT NULL DEFAULT 0,
 	email_verification_required INTEGER NOT NULL DEFAULT 0,
+	oidc_issuer TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS oidc_identities (
+	issuer TEXT NOT NULL,
+	subject TEXT NOT NULL,
+	user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	PRIMARY KEY (issuer, subject),
+	UNIQUE (user_id)
+);
+CREATE TABLE IF NOT EXISTS casdoor_oauth_states (
+	state_hash TEXT PRIMARY KEY,
+	browser_hash TEXT NOT NULL,
+	verifier TEXT NOT NULL,
+	expires_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS github_connections (
 	user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,

@@ -72,7 +72,9 @@ func (s *Server) modelContext(ctx context.Context, models ...string) (protocol.M
 	cfg := s.cfg.forModel(models...)
 	if cfg.ContextTokens != 0 {
 		source := "MIKA_CONTEXT_TOKENS"
-		if cfg.OpenAIModel == modelUltra && cfg.UltraContextTokens != 0 {
+		if cfg.OpenAIModel == modelPro && cfg.ProContextTokens != 0 {
+			source = "MIKA_PRO_CONTEXT_TOKENS"
+		} else if cfg.OpenAIModel == modelUltra && cfg.UltraContextTokens != 0 {
 			source = "MIKA_ULTRA_CONTEXT_TOKENS"
 		}
 		return protocol.ModelContext{Model: cfg.OpenAIModel, ContextTokens: cfg.ContextTokens, Source: source}, nil
@@ -245,14 +247,22 @@ func (s *Server) fetchModelJSON(ctx context.Context, endpoint, key string, dst a
 }
 
 func (s *Server) proxyModelContext(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.modelTask(w, r); !ok {
+	task, ok := s.modelTask(w, r)
+	if !ok {
 		return
 	}
-	model := s.cfg.OpenAIModel
+	member, ok := s.readSuperMikaMember(w, task.UserID)
+	if !ok {
+		return
+	}
+	model := s.cfg.accountDefaultChatModel(member)
 	// Older agents validate against their startup model and send no header.
 	// Updated agents always identify the active turn, even when it is queued.
 	if selected := r.Header.Get("X-Mika-Turn-Model"); allowedChatModel(selected) {
 		model = selected
+	}
+	if !s.allowAvailableChatModel(w, model, member) {
+		return
 	}
 	info, err := s.modelContext(r.Context(), model)
 	if err != nil {

@@ -1,11 +1,16 @@
 package agent
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
+
+	"mika/internal/websearch"
 )
 
 // Keep the gateway in memory so this measures local request preparation.
@@ -17,6 +22,74 @@ func (benchmarkCompletionTransport) RoundTrip(*http.Request) (*http.Response, er
 		Header:     make(http.Header),
 		Body:       io.NopCloser(strings.NewReader(`{"choices":[{"message":{"role":"assistant","content":"done"}}]}`)),
 	}, nil
+}
+
+// Both paths include the same event writes and conversation saves. The simulated
+// latency isolates scheduling; no model, search provider or Docker is involved.
+func BenchmarkToolReadBatch(b *testing.B) {
+	for _, parallel := range []bool{false, true} {
+		name := "serial"
+		if parallel {
+			name = "parallel"
+		}
+		b.Run(name, func(b *testing.B) {
+			a, err := New(Config{Workspace: b.TempDir()})
+			if err != nil {
+				b.Fatal(err)
+			}
+			a.tools.WebSearch = func(ctx context.Context, req websearch.Request) (websearch.Response, error) {
+				timer := time.NewTimer(20 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+					return websearch.Response{Query: req.Query}, nil
+				case <-ctx.Done():
+					return websearch.Response{}, ctx.Err()
+				}
+			}
+			calls := batchSearchCalls(8)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				a.convo = a.convo[:1]
+				if parallel {
+					if failed, err := a.runToolCalls(b.Context(), calls); failed || err != nil {
+						b.Fatalf("failed=%v err=%v", failed, err)
+					}
+				} else {
+					for i := range calls {
+						if failed, err := a.runToolCalls(b.Context(), calls[i:i+1]); failed || err != nil {
+							b.Fatalf("failed=%v err=%v", failed, err)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkShellOutputCapture(b *testing.B) {
+	chunk := []byte(strings.Repeat("x", 32<<10))
+	for _, bounded := range []bool{false, true} {
+		name := "unbounded"
+		if bounded {
+			name = "bounded"
+		}
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var output io.Writer = &bytes.Buffer{}
+				if bounded {
+					output = &cappedOutput{limit: 32769}
+				}
+				for range 1024 {
+					if _, err := output.Write(chunk); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+	}
 }
 
 func BenchmarkAgentComplete(b *testing.B) {

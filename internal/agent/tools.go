@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -136,12 +135,35 @@ func (t Tools) bash(ctx context.Context, command string) (string, bool) {
 		"LANG=C.UTF-8",
 		"TERM=xterm",
 	}
-	var stdout, stderr bytes.Buffer
+	limit := t.Limit
+	if limit <= 0 {
+		limit = protocol.OutputLimitBytes
+	}
+	// Drain both pipes completely, but retain only enough bytes for the final
+	// preview and its truncation marker. Verbose commands must not grow memory
+	// without bound or fail with a broken pipe when the preview is full.
+	stdout := cappedOutput{limit: limit + 1}
+	stderr := cappedOutput{limit: limit + 1}
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	return joinOutput(stdout.String(), stderr.String(), err), err == nil
 }
+
+type cappedOutput struct {
+	data  []byte
+	limit int
+}
+
+func (b *cappedOutput) Write(p []byte) (int, error) {
+	n := len(p)
+	if remaining := b.limit - len(b.data); remaining > 0 {
+		b.data = append(b.data, p[:min(n, remaining)]...)
+	}
+	return n, nil
+}
+
+func (b *cappedOutput) String() string { return string(b.data) }
 
 func (t Tools) readFile(path string) (string, bool) {
 	return t.readFileRange(path, 0, 0)

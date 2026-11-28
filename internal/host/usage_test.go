@@ -294,6 +294,42 @@ func TestSharedQuotaPreservesLegacyUsageAndHalfUnits(t *testing.T) {
 	}
 }
 
+func TestRetiredAstraReservationRetainsOriginalRate(t *testing.T) {
+	store := openTestStore(t)
+	seedUser(t, store, "owner")
+	s := &Server{store: store}
+	reset := time.Now().Add(time.Hour).Unix()
+	for _, table := range []string{"account_token_usage", "account_short_token_usage"} {
+		if _, err := store.db.Exec(`INSERT INTO `+table+` (user_id, resets_at) VALUES ('owner', ?)`, reset); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.db.Exec(`INSERT INTO token_reservations(id, user_id, tokens, pro, code, astra_rate_eighths, resets_at, expires_at)
+		VALUES ('retired', 'owner', 16, 0, 2, 1, ?, ?)`, reset, reset); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`INSERT INTO short_token_reservations VALUES ('retired', ?)`, reset); err != nil {
+		t.Fatal(err)
+	}
+	check := func(used, reserved int64) {
+		t.Helper()
+		u, err := s.tokenUsage("owner")
+		if err != nil || len(u.Windows) != 2 {
+			t.Fatalf("usage: %+v %v", u, err)
+		}
+		for _, w := range u.Windows {
+			if w.Used != used || w.Reserved != reserved {
+				t.Fatalf("%s: got %+v, want used=%d reserved=%d", w.Kind, w, used, reserved)
+			}
+		}
+	}
+	check(0, 2)
+	if err := store.settleTokens("retired", 8); err != nil {
+		t.Fatal(err)
+	}
+	check(1, 0)
+}
+
 func TestProWeightedOutputBoundary(t *testing.T) {
 	store := openTestStore(t)
 	seedUser(t, store, "owner")
@@ -475,7 +511,7 @@ func TestTokenUsageBodyMissingUsageAndInterruptedStream(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
 			var charged int64
-			b := &tokenUsageBody{ReadCloser: io.NopCloser(strings.NewReader(tc.body)), sse: tc.sse, input: 100, output: 1000, settle: func(n int64) { calls++; charged = n }}
+			b := &tokenUsageBody{ReadCloser: io.NopCloser(strings.NewReader(tc.body)), sse: tc.sse, input: 100, output: 1000, settle: func(n int64, _ bool) { calls++; charged = n }}
 			if _, err := io.Copy(io.Discard, b); err != nil {
 				t.Fatal(err)
 			}
@@ -487,7 +523,7 @@ func TestTokenUsageBodyMissingUsageAndInterruptedStream(t *testing.T) {
 		})
 	}
 	calls := 0
-	b := &tokenUsageBody{ReadCloser: io.NopCloser(strings.NewReader("data: partial response")), sse: true, input: 100, output: 1000, settle: func(n int64) {
+	b := &tokenUsageBody{ReadCloser: io.NopCloser(strings.NewReader("data: partial response")), sse: true, input: 100, output: 1000, settle: func(n int64, _ bool) {
 		calls++
 		if n != 104 {
 			t.Errorf("partial charge %d", n)

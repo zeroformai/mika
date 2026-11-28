@@ -3,6 +3,13 @@ let showSettings;
 let usernamePolicyRequest = null;
 
 export function initialize() {
+  const description = document.getElementById("usage-description");
+  if (ultraOnly) {
+    description.textContent = "Ultra 任务使用当前账号的额度。";
+  } else {
+    const allowance = state.account?.supermika === true ? "Pro 和 Ultra 共享当前账号的使用额度。" : "Pro 使用当前账号的额度。";
+    description.textContent = allowance + (liteDisabled ? "" : "Lite 不消耗额度。");
+  }
   bindSettings();
   bindPasswordChange();
   bindLoginEmailVerification();
@@ -147,16 +154,209 @@ export function renderSettings() {
   const email = state.account?.email || "";
   document.getElementById("settings-account-name").textContent = accountName();
   document.getElementById("settings-account-email").textContent = email;
+  const casdoorAccountURL = state.account?.casdoor_account_url;
+  document.getElementById("settings-local-password").hidden = !!casdoorAccountURL;
+  document.getElementById("settings-local-email-verification").hidden = !!casdoorAccountURL;
+  document.getElementById("settings-casdoor-account").hidden = !casdoorAccountURL;
+  if (casdoorAccountURL) document.getElementById("settings-casdoor-account-link").href = casdoorAccountURL;
   const loginEmailVerification = document.getElementById("settings-login-email-verification");
   if (!loginEmailVerification.disabled) loginEmailVerification.checked = state.account?.login_email_verification !== false;
 }
 
+function bindTokenActivity() {
+  const card = document.getElementById("token-activity");
+  const content = document.getElementById("token-activity-content");
+  const status = document.getElementById("token-activity-status");
+  const retry = document.getElementById("token-activity-retry");
+  const plot = document.getElementById("token-activity-plot");
+  const scroll = document.getElementById("token-activity-scroll");
+  const detail = document.getElementById("token-activity-detail");
+  const tabs = [...card.querySelectorAll("[role='tab']")];
+  const number = value => new Intl.NumberFormat("zh-CN").format(value);
+  const date = key => new Date(key + "T00:00:00Z");
+  const key = day => day.toISOString().slice(0, 10);
+  const addDays = (day, n) => new Date(+day + n * 86400_000);
+  let data = null;
+  let view = "daily";
+  let loading = false;
+  let positioned = false;
+  let previousWidth = 0;
+  new ResizeObserver(() => {
+    const width = scroll.clientWidth;
+    if (!width) return;
+    const followedLatest = previousWidth && scroll.scrollLeft >= scroll.scrollWidth - previousWidth - 5;
+    previousWidth = width;
+    if (data && followedLatest) scroll.scrollLeft = scroll.scrollWidth;
+  }).observe(scroll);
+  const render = () => {
+    if (!data) return;
+    const focusedKey = plot.contains(document.activeElement) ? document.activeElement.dataset.key : "";
+    const start = date(data.start_date);
+    const end = date(data.end_date);
+    const first = addDays(start, -(start.getUTCDay() + 6) % 7);
+    const weeks = Math.floor((+end - first) / (7 * 86400_000)) + 1;
+    const days = new Map(data.days.map(day => [day.date, day]));
+    const groups = [];
+    const labels = document.createElement("div");
+    labels.className = "token-activity-months";
+    let lastMonth = "";
+    for (let i = 0; i < weeks; i++) {
+      const from = addDays(first, i * 7);
+      const to = addDays(from, 6);
+      const group = { date: key(from < start ? start : from), end: key(to > end ? end : to), tokens: 0, requests: 0, estimated_tokens: 0 };
+      for (let n = 0; n < 7; n++) {
+        const day = days.get(key(addDays(from, n)));
+        if (day) for (const field of ["tokens", "requests", "estimated_tokens"]) group[field] += day[field];
+      }
+      groups.push(group);
+      const labelDate = from < start ? start : from;
+      const month = labelDate.toISOString().slice(0, 7);
+      if (month !== lastMonth) {
+        const label = document.createElement("span");
+        label.textContent = labelDate.getUTCMonth() + 1 + "月";
+        label.style.gridColumn = i + 1;
+        labels.append(label);
+        lastMonth = month;
+      }
+    }
+    plot.style.setProperty("--weeks", weeks);
+    const graph = document.createElement("div");
+    graph.className = view === "daily" ? "token-activity-grid" : "token-activity-bars" + (view === "total" ? " is-total" : "");
+    const maxDaily = Math.max(1, ...data.days.map(day => day.tokens));
+    const maxWeekly = Math.max(1, ...groups.map(group => group.tokens));
+    let cumulative = data.total_tokens - data.period_tokens;
+    const button = (item, value, label, className) => {
+      const cell = document.createElement("button");
+      cell.type = "button";
+      cell.className = className;
+      cell.dataset.key = item.date;
+      cell.tabIndex = -1;
+      const text = view === "total"
+        ? `截至 ${item.end}：累计 ${number(value)} Token；当周 ${number(item.tokens)} Token，${number(item.requests)} 次调用`
+        : `${label}：${number(value)} Token，${number(item.requests)} 次调用`;
+      const fullText = text + (item.estimated_tokens ? `（其中 ${number(item.estimated_tokens)} Token 为估算）` : "");
+      cell.title = fullText;
+      cell.setAttribute("aria-label", fullText);
+      const show = () => { detail.textContent = fullText; };
+      cell.addEventListener("pointerenter", show);
+      cell.addEventListener("focus", show);
+      cell.addEventListener("click", show);
+      graph.append(cell);
+      return cell;
+    };
+    if (view === "daily") {
+      for (let i = 0; i < weeks * 7; i++) {
+        const stamp = key(addDays(first, i));
+        const item = days.get(stamp);
+        if (!item) {
+          const blank = document.createElement("span");
+          blank.className = "token-activity-cell is-padding";
+          blank.setAttribute("aria-hidden", "true");
+          graph.append(blank);
+          continue;
+        }
+        const cell = button(item, item.tokens, stamp, "token-activity-cell");
+        cell.dataset.level = item.tokens ? Math.min(4, Math.ceil(item.tokens / maxDaily * 4)) : 0;
+      }
+    } else {
+      for (const item of groups) {
+        cumulative += item.tokens;
+        const value = view === "total" ? cumulative : item.tokens;
+        const cell = button(item, value, `${item.date} 至 ${item.end}`, "token-activity-bar" + (value ? "" : " is-zero"));
+        cell.style.setProperty("--height", value / (view === "total" ? Math.max(1, data.total_tokens) : maxWeekly) * 100);
+      }
+    }
+    const cells = [...graph.querySelectorAll("button")];
+    const focused = cells.find(cell => cell.dataset.key === focusedKey);
+    (focused || cells.at(-1)).tabIndex = 0;
+    graph.addEventListener("keydown", event => {
+      if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+      const index = cells.indexOf(event.target);
+      if (index < 0) return;
+      event.preventDefault();
+      const step = view === "daily" && ["ArrowLeft", "ArrowRight"].includes(event.key) ? 7 : 1;
+      const target = event.key === "Home" ? 0 : event.key === "End" ? cells.length - 1
+        : Math.max(0, Math.min(cells.length - 1, index + (["ArrowLeft", "ArrowUp"].includes(event.key) ? -step : step)));
+      cells.forEach((cell, i) => { cell.tabIndex = i === target ? 0 : -1; });
+      cells[target].focus({ preventScroll: true });
+      cells[target].scrollIntoView({ block: "nearest", inline: "nearest" });
+    });
+    plot.replaceChildren(graph, labels);
+    if (focused) focused.focus({ preventScroll: true });
+    document.getElementById("token-activity-chart").setAttribute("aria-labelledby", "token-view-" + view);
+    document.getElementById("token-activity-range").textContent = `${data.start_date} — ${data.end_date}`;
+    document.getElementById("token-activity-legend").hidden = view !== "daily";
+    for (const [id, field] of [["today", "today_tokens"], ["week", "week_tokens"], ["period", "period_tokens"], ["total", "total_tokens"]]) {
+      document.getElementById("token-" + id).textContent = number(data[field]);
+    }
+    document.getElementById("token-activity-note").textContent = `按 ${data.timezone} 统计原始输入与输出 Token，包含 Lite；每周从周一开始。历史按日数据从本功能启用后开始记录，累计不随额度重置。`
+      + (data.estimated_tokens ? ` 累计包含 ${number(data.estimated_tokens)} 个估算 Token。` : "");
+    status.textContent = data.period_tokens ? "" : data.total_tokens ? "近十二个月暂无 Token 活动。" : "暂无 Token 活动，开始对话后将在这里显示。";
+    content.hidden = false;
+    if (!positioned) {
+      scroll.scrollLeft = scroll.scrollWidth;
+      positioned = true;
+    }
+  };
+  const select = tab => {
+    view = tab.dataset.view;
+    tabs.forEach(item => {
+      item.setAttribute("aria-selected", String(item === tab));
+      item.tabIndex = item === tab ? 0 : -1;
+    });
+    detail.textContent = "悬停或点按图表查看用量";
+    render();
+  };
+  tabs.forEach((tab, index) => {
+    tab.addEventListener("click", () => select(tab));
+    tab.addEventListener("keydown", event => {
+      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (index + (event.key === "ArrowLeft" ? -1 : 1) + tabs.length) % tabs.length;
+      select(tabs[next]);
+      tabs[next].focus();
+    });
+  });
+  const load = async () => {
+    if (loading) return;
+    loading = true;
+    card.setAttribute("aria-busy", "true");
+    retry.hidden = true;
+    if (!data) status.textContent = "正在加载 Token 活动…";
+    try {
+      const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+      const result = await api("/api/usage/activity?timezone=" + encodeURIComponent(timezone));
+      const validDate = value => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(+date(value)) && key(date(value)) === value;
+      if (!validDate(result?.start_date) || !validDate(result?.end_date) || !Array.isArray(result.days) || !result.days.length || result.days.length > 366
+          || !["today_tokens", "week_tokens", "period_tokens", "total_tokens", "estimated_tokens"].every(field => Number.isSafeInteger(result[field]) && result[field] >= 0)
+          || !result.days.every((day, i) => validDate(day.date) && day.date === key(addDays(date(result.start_date), i))
+            && ["tokens", "requests", "estimated_tokens"].every(field => Number.isSafeInteger(day[field]) && day[field] >= 0))
+          || result.days.at(-1).date !== result.end_date || result.total_tokens < result.period_tokens) throw new Error("Token 活动数据不完整，请重试");
+      data = result;
+      render();
+    } catch (error) {
+      data = null;
+      content.hidden = true;
+      status.textContent = error.message;
+      retry.hidden = false;
+    } finally {
+      loading = false;
+      card.setAttribute("aria-busy", "false");
+    }
+  };
+  retry.addEventListener("click", load);
+  return { load };
+}
+
 function bindUsage(dialog) {
+  const activity = bindTokenActivity();
   const status = document.getElementById("usage-status");
   const limits = document.getElementById("usage-limits");
   const refresh = document.getElementById("usage-refresh");
   let data = null;
   let receivedAt = 0;
+  let lastLoadAt = 0;
   let loading = false;
   let timer = null;
   const active = () => dialog.open && !document.getElementById("settings-usage").hidden;
@@ -165,8 +365,10 @@ function bindUsage(dialog) {
     const now = Date.parse(data.server_now) + performance.now() - receivedAt;
     for (const [kind, prefix] of [["five_hour", "usage-five-hour"], ["weekly", "usage-weekly"]]) {
       const window = data.windows.find(item => item.kind === kind);
-      const remaining = Math.max(0, Math.min(100, window.remaining_percent));
       const reset = document.getElementById(prefix + "-reset");
+      reset.closest(".usage-window").hidden = !window;
+      if (!window) continue;
+      const remaining = Math.max(0, Math.min(100, window.remaining_percent));
       if (!window.resets_at) {
         reset.textContent = "首次使用后开始计时";
         reset.removeAttribute("title");
@@ -185,15 +387,17 @@ function bindUsage(dialog) {
   };
   const load = async () => {
     if (loading) return;
+    void activity.load();
     loading = true;
+    lastLoadAt = performance.now();
     refresh.disabled = true;
     limits.setAttribute("aria-busy", "true");
     status.textContent = "正在加载使用情况…";
     try {
       const result = await api("/api/usage");
-      if (!Number.isFinite(Date.parse(result?.server_now)) || !["weekly", "five_hour"].every(kind => {
-        const window = result?.windows?.find(item => item.kind === kind);
-        return window && Number.isFinite(window.used) && Number.isFinite(window.limit) && window.limit > 0
+      if (!Number.isFinite(Date.parse(result?.server_now)) || !Array.isArray(result.windows) ||
+          !result.windows.some(window => window.kind === "weekly") || !result.windows.every(window => {
+        return Number.isFinite(window.used) && Number.isFinite(window.limit) && window.limit > 0
           && Number.isFinite(window.remaining_percent) && (!window.resets_at || Number.isFinite(Date.parse(window.resets_at)));
       })) throw new Error("使用情况数据不完整，请重试");
       data = result;
@@ -222,7 +426,7 @@ function bindUsage(dialog) {
     timer = setInterval(() => {
       if (!active()) { stop(); return; }
       render();
-      if (data && performance.now() - receivedAt >= 30_000) void load();
+      if (performance.now() - lastLoadAt >= 30_000) void load();
     }, 1000);
   };
 }
@@ -302,7 +506,7 @@ function bindSettings() {
   const dialog = document.getElementById("settings-dialog");
   const selectUsage = bindUsage(dialog);
   const selectConnections = bindGitHub(dialog);
-  const tabs = [...dialog.querySelectorAll("[role='tab']")];
+  const tabs = [...dialog.querySelectorAll(".settings-nav [role='tab']")];
   const selectTab = (tab) => {
     for (const item of tabs) {
       const selected = item === tab;

@@ -202,7 +202,7 @@ func TestLiveConfiguredModelContext(t *testing.T) {
 		t.Skip("set MIKA_TEST_LIVE_MODEL_METADATA=1 to verify configured provider metadata")
 	}
 	cfg := Load(filepath.Join("..", ".."))
-	cfg.ContextTokens = 0
+	cfg.ContextTokens, cfg.ProContextTokens, cfg.UltraContextTokens = 0, 0, 0
 	s := &Server{cfg: cfg, quick: &http.Client{Timeout: 15 * time.Second}}
 	info, err := s.modelContext(t.Context())
 	if err != nil {

@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"math"
 	"net/http"
 	"net/netip"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"mika/internal/mcpclient"
+	"mika/internal/protocol"
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
@@ -49,6 +51,7 @@ type StartSpec struct {
 	TurnTimeoutSec       int
 	MCPConfigJSON        string
 	GitHubEnabled        bool
+	Resources            *protocol.SubagentResources
 }
 
 // StartResult identifies a running agent container.
@@ -109,6 +112,15 @@ func (r *Runtime) Port(ctx context.Context, id string) (int, error) {
 
 // Start builds the image when needed and launches one Linux container.
 func (r *Runtime) Start(ctx context.Context, spec StartSpec) (StartResult, error) {
+	memory := int64(512 << 20)
+	cpu := int64(500_000_000)
+	if spec.Resources != nil {
+		if !spec.Resources.Valid() {
+			return StartResult{}, errors.New("子 Agent 的电脑资源超出允许范围")
+		}
+		memory = int64(spec.Resources.MemoryMiB) << 20
+		cpu = int64(math.Round(spec.Resources.CPU * 1e9))
+	}
 	// Read only the administrator's host configuration, never a workspace file.
 	// Validate before replacing an existing container.
 	mcpJSON, err := loadMCPConfig(r.cfg)
@@ -138,7 +150,6 @@ func (r *Runtime) Start(ctx context.Context, spec StartSpec) (StartResult, error
 		return StartResult{}, err
 	}
 	pids := int64(256)
-	memory := int64(512 << 20)
 	options := client.ContainerCreateOptions{
 		Name: name,
 		Config: &container.Config{
@@ -165,7 +176,7 @@ func (r *Runtime) Start(ctx context.Context, spec StartSpec) (StartResult, error
 			Resources: container.Resources{
 				Memory:     memory,
 				MemorySwap: memory, // Equal to Memory disables additional swap.
-				NanoCPUs:   500_000_000,
+				NanoCPUs:   cpu,
 				PidsLimit:  &pids,
 			},
 		},
@@ -175,8 +186,15 @@ func (r *Runtime) Start(ctx context.Context, spec StartSpec) (StartResult, error
 	if err != nil {
 		return StartResult{}, err
 	}
+	started := false
+	defer func() {
+		if !started {
+			cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_, _ = r.cli.ContainerRemove(cleanup, created.ID, client.ContainerRemoveOptions{Force: true})
+		}
+	}()
 	if _, err := r.cli.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
-		_, _ = r.cli.ContainerRemove(ctx, created.ID, client.ContainerRemoveOptions{Force: true})
 		return StartResult{}, err
 	}
 	port, err := r.waitPort(ctx, created.ID)
@@ -187,7 +205,19 @@ func (r *Runtime) Start(ctx context.Context, spec StartSpec) (StartResult, error
 		status := r.stateText(ctx, created.ID)
 		return StartResult{}, fmt.Errorf("%w (%s)", err, status)
 	}
+	started = true
 	return StartResult{ContainerID: created.ID, HostPort: port}, nil
+}
+
+func (r *Runtime) removeSubagent(ctx context.Context, taskID string) error {
+	if err := r.ready(); err != nil {
+		return err
+	}
+	_, err := r.cli.ContainerRemove(ctx, containerName(taskID), client.ContainerRemoveOptions{Force: true})
+	if cerrdefs.IsNotFound(err) {
+		return nil
+	}
+	return err
 }
 
 // Stop removes the task container and leaves the workspace directory in place.
@@ -224,7 +254,11 @@ func (r *Runtime) ensureImage(ctx context.Context) error {
 	if !cerrdefs.IsNotFound(err) && !strings.Contains(err.Error(), "No such image") {
 		return err
 	}
-	r.build <- struct{}{}
+	select {
+	case r.build <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	defer func() { <-r.build }()
 	_, err = r.cli.ImageInspect(ctx, imageRef)
 	if err == nil {
@@ -298,6 +332,7 @@ func applyTaskPermissions(options *client.ContainerCreateOptions, mode string) {
 func containerEnv(spec StartSpec) []string {
 	return []string{
 		"MIKA_TASK_MODE=" + spec.Mode,
+		"MIKA_CAN_DELEGATE=" + strconv.FormatBool(spec.Resources == nil),
 		"MIKA_MCP_SERVERS=" + spec.MCPConfigJSON,
 		"MIKA_LLM_BASE=" + spec.LLMBase,
 		"MIKA_LLM_TOKEN=" + spec.Token,

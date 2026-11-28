@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 const (
 	quotaWeek               = 7 * 24 * time.Hour
 	defaultWeeklyTokenLimit = 30_000_000
+	ultraQuotaEighths       = 16
 )
 
 type usageWindow struct {
@@ -33,15 +35,24 @@ type accountUsage struct {
 	Windows   []usageWindow `json:"windows"`
 }
 
-func (s *Server) quotaWindows() []usageWindow {
+func (s *Server) quotaWindows(tx *sql.Tx, userID string) ([]usageWindow, error) {
+	var superMika bool
+	if err := tx.QueryRow(superMikaQuery, userID).Scan(&superMika); err != nil {
+		return nil, err
+	}
 	total := s.cfg.WeeklyTokenLimit
 	if total <= 0 {
 		total = defaultWeeklyTokenLimit
 	}
-	return []usageWindow{{Kind: "weekly", Limit: total}, {Kind: "five_hour", Limit: max(int64(1), total/4)}}
+	if superMika {
+		return []usageWindow{{Kind: "weekly", Limit: total + min(total, math.MaxInt64-total)}}, nil
+	}
+	return []usageWindow{{Kind: "weekly", Limit: total}, {Kind: "five_hour", Limit: max(int64(1), total/4)}}, nil
 }
 
-// Preserve the first discount in quarters and the additional discount in eighths.
+// Preserve the first code discount in quarters and additional discounts in eighths.
+// The eighths ledger also discounts current Ultra and historical Astra calls from the
+// historical raw-counter formula.
 // Existing charges and reservations retain their original rates; round only the sum.
 func weightedTokens(total, pro, ultra, discountQuarters, discountEighths int64) int64 {
 	return ceilQuotaUnits(total*8 + pro*4 + ultra*32 - discountQuarters*2 - discountEighths)
@@ -59,7 +70,7 @@ func modelQuotaEighths(model, mode string) int64 {
 	if model == modelPro {
 		rate = 12
 	} else if model == modelUltra {
-		rate = 40
+		rate = ultraQuotaEighths
 	}
 	if mode == taskModeCode {
 		rate /= 4
@@ -68,16 +79,19 @@ func modelQuotaEighths(model, mode string) int64 {
 }
 
 func readTokenUsage(tx *sql.Tx, userID string, windows []usageWindow, at time.Time) (accountUsage, error) {
+	const reservedUnits = `(tokens * CASE WHEN astra_rate_eighths > 0 THEN astra_rate_eighths
+		ELSE (CASE WHEN ultra = 2 THEN 16 WHEN ultra = 1 THEN 40 WHEN pro = 1 THEN 12 ELSE 8 END) /
+			(CASE WHEN code = 2 THEN 4 WHEN code = 1 THEN 2 ELSE 1 END) END + 7) / 8`
 	usage := accountUsage{ServerNow: at.UTC(), Windows: windows}
 	for i := range usage.Windows {
 		window := &usage.Windows[i]
 		var total, pro, ultra, discount, extraDiscount, resets int64
 		query := `SELECT total_used, pro_used, ultra_used, code_discount_quarters, code_discount_eighths, resets_at FROM account_token_usage WHERE user_id = ?`
-		reservedQuery := `SELECT coalesce(sum((tokens * (CASE WHEN ultra = 1 THEN 40 WHEN pro = 1 THEN 12 ELSE 8 END) / (CASE WHEN code = 2 THEN 4 WHEN code = 1 THEN 2 ELSE 1 END) + 7) / 8), 0)
+		reservedQuery := `SELECT coalesce(sum(` + reservedUnits + `), 0)
 			FROM token_reservations WHERE user_id = ? AND resets_at = ? AND expires_at > ?`
 		if window.Kind == "five_hour" {
 			query = `SELECT total_used, pro_used, ultra_used, code_discount_quarters, code_discount_eighths, resets_at FROM account_short_token_usage WHERE user_id = ?`
-			reservedQuery = `SELECT coalesce(sum((r.tokens * (CASE WHEN r.ultra = 1 THEN 40 WHEN r.pro = 1 THEN 12 ELSE 8 END) / (CASE WHEN r.code = 2 THEN 4 WHEN r.code = 1 THEN 2 ELSE 1 END) + 7) / 8), 0)
+			reservedQuery = `SELECT coalesce(sum(` + reservedUnits + `), 0)
 				FROM token_reservations r JOIN short_token_reservations s ON s.reservation_id = r.id
 				WHERE r.user_id = ? AND s.resets_at = ? AND r.expires_at > ?`
 		}
@@ -106,7 +120,11 @@ func (s *Server) tokenUsage(userID string) (accountUsage, error) {
 		return accountUsage{}, err
 	}
 	defer tx.Rollback()
-	return readTokenUsage(tx, userID, s.quotaWindows(), time.Now())
+	windows, err := s.quotaWindows(tx, userID)
+	if err != nil {
+		return accountUsage{}, err
+	}
+	return readTokenUsage(tx, userID, windows, time.Now())
 }
 
 func (s *Server) usage(w http.ResponseWriter, r *http.Request) {
@@ -199,6 +217,11 @@ func (s *Server) reserveTokens(userID string, model string, input, output int64,
 	if mode == taskModeCode {
 		codeRate = 2
 	}
+	// Ultra price version: 0 = other models, 1 = legacy 5x, 2 = current 2x.
+	ultraRate := 0
+	if model == modelUltra {
+		ultraRate = 2
+	}
 	tx, err := s.store.db.Begin()
 	if err != nil {
 		return "", 0, err
@@ -208,7 +231,11 @@ func (s *Server) reserveTokens(userID string, model string, input, output int64,
 	if _, err = tx.Exec(`DELETE FROM token_reservations WHERE expires_at <= ?`, at.Unix()); err != nil {
 		return "", 0, err
 	}
-	usage, err := readTokenUsage(tx, userID, s.quotaWindows(), at)
+	windows, err := s.quotaWindows(tx, userID)
+	if err != nil {
+		return "", 0, err
+	}
+	usage, err := readTokenUsage(tx, userID, windows, at)
 	if err != nil {
 		return "", 0, err
 	}
@@ -250,18 +277,21 @@ func (s *Server) reserveTokens(userID string, model string, input, output int64,
 	if err != nil {
 		return "", 0, err
 	}
-	_, err = tx.Exec(`INSERT INTO token_reservations(id, user_id, tokens, pro, ultra, code, resets_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, id, userID, input+output, model == modelPro, model == modelUltra, codeRate, usage.Windows[0].ResetsAt.Unix(), at.Add(6*time.Minute).Unix())
+	_, err = tx.Exec(`INSERT INTO token_reservations(id, user_id, tokens, pro, ultra, code, resets_at, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, id, userID, input+output, model == modelPro, ultraRate, codeRate, usage.Windows[0].ResetsAt.Unix(), at.Add(6*time.Minute).Unix())
 	if err != nil {
 		return "", 0, err
 	}
-	if _, err = tx.Exec(`INSERT INTO short_token_reservations(reservation_id, resets_at) VALUES (?, ?)`, id, usage.Windows[1].ResetsAt.Unix()); err != nil {
-		return "", 0, err
+	if len(usage.Windows) > 1 {
+		if _, err = tx.Exec(`INSERT INTO short_token_reservations(reservation_id, resets_at) VALUES (?, ?)`, id, usage.Windows[1].ResetsAt.Unix()); err != nil {
+			return "", 0, err
+		}
 	}
 	return id, output, tx.Commit()
 }
 
-func (s *Store) settleTokens(id string, tokens int64) error {
-	if id == "" {
+func (s *Store) settleTokens(id string, tokens int64, records ...tokenActivityRecord) error {
+	if id == "" && len(records) == 0 {
 		return nil
 	}
 	tx, err := s.db.Begin()
@@ -269,11 +299,45 @@ func (s *Store) settleTokens(id string, tokens int64) error {
 		return err
 	}
 	defer tx.Rollback()
+	record := tokenActivityRecord{ID: id, At: time.Now(), Mode: taskModeWork}
+	if len(records) > 0 {
+		record = records[0]
+	}
+	if id != "" {
+		var pro, ultra, code, astraRate int
+		err := tx.QueryRow(`SELECT user_id, pro, ultra, code, astra_rate_eighths FROM token_reservations WHERE id = ?`, id).Scan(&record.UserID, &pro, &ultra, &code, &astraRate)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil // A repeated settlement must not count the same call twice.
+		}
+		if err != nil {
+			return err
+		}
+		record.ID = id
+		if len(records) == 0 {
+			record.Model = modelPro
+			if astraRate > 0 {
+				record.Model = retiredModelAstra
+			} else if ultra != 0 {
+				record.Model = modelUltra
+			} else if pro == 0 {
+				record.Model = "legacy"
+			}
+			if code != 0 {
+				record.Mode = taskModeCode
+			}
+		}
+	}
+	if tokens > 0 {
+		if err := insertTokenActivity(tx, record, tokens); err != nil {
+			return err
+		}
+	}
 	_, err = tx.Exec(`UPDATE account_short_token_usage SET total_used = total_used + ?,
 		pro_used = pro_used + CASE WHEN (SELECT pro FROM token_reservations WHERE id = ?) = 1 THEN ? ELSE 0 END,
-		ultra_used = ultra_used + CASE WHEN (SELECT ultra FROM token_reservations WHERE id = ?) = 1 THEN ? ELSE 0 END,
-        code_discount_quarters = code_discount_quarters + coalesce((SELECT CASE WHEN code IN (1, 2) THEN ? * (CASE WHEN ultra = 1 THEN 10 WHEN pro = 1 THEN 3 ELSE 2 END) ELSE 0 END FROM token_reservations WHERE id = ?), 0),
-        code_discount_eighths = code_discount_eighths + coalesce((SELECT CASE WHEN code = 2 THEN ? * (CASE WHEN ultra = 1 THEN 10 WHEN pro = 1 THEN 3 ELSE 2 END) ELSE 0 END FROM token_reservations WHERE id = ?), 0)
+		ultra_used = ultra_used + CASE WHEN (SELECT ultra FROM token_reservations WHERE id = ?) IN (1, 2) THEN ? ELSE 0 END,
+		code_discount_quarters = code_discount_quarters + coalesce((SELECT CASE WHEN astra_rate_eighths = 0 AND code IN (1, 2) THEN ? * (CASE WHEN ultra = 2 THEN 4 WHEN ultra = 1 THEN 10 WHEN pro = 1 THEN 3 ELSE 2 END) ELSE 0 END FROM token_reservations WHERE id = ?), 0),
+		code_discount_eighths = code_discount_eighths + coalesce((SELECT ? * (CASE WHEN astra_rate_eighths > 0 THEN 8 - astra_rate_eighths
+			ELSE (CASE WHEN ultra = 2 THEN 24 ELSE 0 END) + (CASE WHEN code = 2 THEN (CASE WHEN ultra = 2 THEN 4 WHEN ultra = 1 THEN 10 WHEN pro = 1 THEN 3 ELSE 2 END) ELSE 0 END) END) FROM token_reservations WHERE id = ?), 0)
 		WHERE (user_id, resets_at) = (SELECT r.user_id, s.resets_at FROM token_reservations r
 			JOIN short_token_reservations s ON s.reservation_id = r.id WHERE r.id = ?)`, tokens, id, tokens, id, tokens, tokens, id, tokens, id, id)
 	if err != nil {
@@ -283,9 +347,10 @@ func (s *Store) settleTokens(id string, tokens int64) error {
 	// accumulated counters so fractional units are not rounded on every response.
 	_, err = tx.Exec(`UPDATE account_token_usage SET total_used = total_used + ?,
 		pro_used = pro_used + CASE WHEN (SELECT pro FROM token_reservations WHERE id = ?) = 1 THEN ? ELSE 0 END,
-		ultra_used = ultra_used + CASE WHEN (SELECT ultra FROM token_reservations WHERE id = ?) = 1 THEN ? ELSE 0 END,
-        code_discount_quarters = code_discount_quarters + coalesce((SELECT CASE WHEN code IN (1, 2) THEN ? * (CASE WHEN ultra = 1 THEN 10 WHEN pro = 1 THEN 3 ELSE 2 END) ELSE 0 END FROM token_reservations WHERE id = ?), 0),
-        code_discount_eighths = code_discount_eighths + coalesce((SELECT CASE WHEN code = 2 THEN ? * (CASE WHEN ultra = 1 THEN 10 WHEN pro = 1 THEN 3 ELSE 2 END) ELSE 0 END FROM token_reservations WHERE id = ?), 0)
+		ultra_used = ultra_used + CASE WHEN (SELECT ultra FROM token_reservations WHERE id = ?) IN (1, 2) THEN ? ELSE 0 END,
+		code_discount_quarters = code_discount_quarters + coalesce((SELECT CASE WHEN astra_rate_eighths = 0 AND code IN (1, 2) THEN ? * (CASE WHEN ultra = 2 THEN 4 WHEN ultra = 1 THEN 10 WHEN pro = 1 THEN 3 ELSE 2 END) ELSE 0 END FROM token_reservations WHERE id = ?), 0),
+		code_discount_eighths = code_discount_eighths + coalesce((SELECT ? * (CASE WHEN astra_rate_eighths > 0 THEN 8 - astra_rate_eighths
+			ELSE (CASE WHEN ultra = 2 THEN 24 ELSE 0 END) + (CASE WHEN code = 2 THEN (CASE WHEN ultra = 2 THEN 4 WHEN ultra = 1 THEN 10 WHEN pro = 1 THEN 3 ELSE 2 END) ELSE 0 END) END) FROM token_reservations WHERE id = ?), 0)
 		WHERE (user_id, resets_at) = (SELECT user_id, resets_at FROM token_reservations WHERE id = ?)`, tokens, id, tokens, id, tokens, tokens, id, tokens, id, id)
 	if err != nil {
 		return err
@@ -360,15 +425,24 @@ func (t *quotaTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	settle := func(tokens int64) {
-		if err := t.server.store.settleTokens(id, max(int64(0), tokens)); err != nil {
+	activityID := id
+	if activityID == "" {
+		activityID, err = randomHex(16)
+		if err != nil {
+			return nil, err
+		}
+	}
+	record := tokenActivityRecord{ID: activityID, UserID: t.task.UserID, Model: model, Mode: t.task.Mode}
+	settle := func(tokens int64, estimated bool) {
+		record.At, record.Estimated = time.Now(), estimated
+		if err := t.server.store.settleTokens(id, max(int64(0), tokens), record); err != nil {
 			log.Printf("记录 Token 用量失败: %v", err)
 		}
 	}
 	payload[outputKey], _ = json.Marshal(output)
 	body, err := json.Marshal(payload)
 	if err != nil {
-		settle(0)
+		settle(0, false)
 		return nil, err
 	}
 	forward := req.Clone(req.Context())
@@ -376,11 +450,11 @@ func (t *quotaTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	forward.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
 	resp, err := t.base.RoundTrip(forward)
 	if err != nil {
-		settle(0)
+		settle(0, false)
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		settle(0)
+		settle(0, false)
 		return resp, nil
 	}
 	resp.Body = &tokenUsageBody{ReadCloser: resp.Body, sse: strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream"), input: input, output: output, settle: settle}
@@ -398,7 +472,7 @@ type tokenUsageBody struct {
 	bytes         int64
 	tokens        int64
 	hasUsage      bool
-	settle        func(int64)
+	settle        func(int64, bool)
 	once          sync.Once
 }
 
@@ -463,7 +537,7 @@ func (b *tokenUsageBody) finish() {
 			// Missing usage or interrupted streams must not become free calls.
 			b.tokens = b.input + min(b.output, b.bytes)
 		}
-		b.settle(b.tokens)
+		b.settle(b.tokens, !b.hasUsage)
 	})
 }
 

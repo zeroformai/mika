@@ -20,11 +20,14 @@ const listDelays = { work: 0, code: 0 };
 let listFailure = false;
 let created = 0;
 let githubConnected = false;
+let superMika = false;
 let githubFailure = false;
 let githubDelay = 0;
 let oauthFailure = false;
 let repositoriesFailure = false;
 let repositoriesDelay = 0;
+let codeChanges = { files: 17, additions: 709, deletions: 37 };
+const codeStreams = new Set();
 const tasks = [
   { id: "work-chat", mode: "work", title: "工作记录", status: "running", title_auto: false },
   { id: "code-chat", mode: "code", repository: "alice/private-project", title: "编程记录", status: "running", title_auto: false },
@@ -40,6 +43,10 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname.endsWith("/events")) {
       res.setHeader("Content-Type", "text/event-stream");
       res.write(": connected\n\n");
+      if (url.pathname === "/api/tasks/code-chat/events") {
+        codeStreams.add(res);
+        res.on("close", () => codeStreams.delete(res));
+      }
       return;
     }
     let data;
@@ -53,6 +60,9 @@ const server = http.createServer(async (req, res) => {
       data = url.searchParams.get("page") === "2"
         ? { repositories: [{ full_name: "org/second-project", private: false }], has_more: false }
         : { repositories: [{ full_name: "alice/private-project", private: true }, { full_name: "alice/public-project", private: false }], has_more: true };
+    } else if (url.pathname.endsWith("/changes")) {
+      data = url.pathname === "/api/tasks/code-chat/changes" && tasks.find(task => task.id === "code-chat").repository === "alice/private-project"
+        ? codeChanges : { files: 0, additions: 0, deletions: 0 };
     } else if (url.pathname.endsWith("/repository") && req.method === "PUT") {
       const task = tasks.find(task => url.pathname === "/api/tasks/" + task.id + "/repository");
       task.repository = JSON.parse(Buffer.concat(chunks).toString()).repository;
@@ -76,7 +86,7 @@ const server = http.createServer(async (req, res) => {
       const task = tasks.find(task => url.pathname === "/api/tasks/" + task.id);
       data = { task, events: [{ seq: 1, type: "user", text: task.title + "独有内容" }], busy: false };
     } else {
-      data = url.pathname === "/api/me" ? { id: "test", username: "测试", email: "test@example.com" }
+      data = url.pathname === "/api/me" ? { id: "test", username: "测试", email: "test@example.com", supermika: superMika }
         : url.pathname === "/api/health" ? { docker: "ready", model: "ready" }
         : url.pathname.endsWith("/files") ? { path: "", entries: [] } : {};
     }
@@ -143,6 +153,24 @@ try {
   await check("work mode includes legacy chats and excludes code", "state.mode === 'work' && state.tasks.length === 2 && document.getElementById('task-list').textContent.includes('工作记录') && !document.getElementById('task-list').textContent.includes('编程记录')");
   assert.equal(requests.filter(req => req.path === "/api/me/github").length, 0, "work mode does not require GitHub");
   await evaluate("prompt.value = '工作草稿'; receiveFiles([new File(['work'], '工作附件.txt')], 'composer'); stashDraft(); pushHistory('', '工作输入历史')");
+  await evaluate("document.querySelector('.home-mode-switch [data-mode=nami]').click()");
+  await check("Nami replaces the right workspace with the SuperMika offer", String.raw`(() => {
+    const notice = document.getElementById('nami-notice');
+    const heading = notice.querySelector('h1').innerText.replace(/\s+/g, ' ');
+    const benefits = [...notice.querySelectorAll('li')].map(item => item.textContent);
+    return heading === 'Nami 只对 SuperMika 订阅用户开放'
+      && benefits.join('|') === '无 5 小时额度限制|2 倍使用额度|解锁 Ultra 访问权限|解锁 Nami 访问权限|Lite、Pro 模型更高思考深度'
+      && notice.querySelector('.nami-purchase span').textContent === '¥ 20/月'
+      && !notice.hidden && getComputedStyle(document.getElementById('split')).display === 'none'
+      && document.querySelector('.home-mode-switch [aria-pressed=true]').dataset.mode === 'nami'
+      && document.querySelectorAll('#task-list > .task').length === 2;
+  })()`);
+  await evaluate("document.getElementById('nami-purchase').click()");
+  await check("the purchase button reports subscription availability", "document.getElementById('nami-purchase-status').textContent === 'SuperMika 订阅暂未开放。'");
+  await evaluate("sendMessage()");
+  assert.equal(requests.filter(req => req.path === "/api/tasks" && req.method === "POST").length, 0, "Nami cannot create a task");
+  await evaluate("document.querySelector('.home-mode-switch [data-mode=work]').click()");
+  await check("returning from Nami restores the work composer and draft", "document.getElementById('nami-notice').hidden && getComputedStyle(document.getElementById('split')).display !== 'none' && prompt.value === '工作草稿' && state.pending[0].name === '工作附件.txt'");
   await evaluate("switchMode('code')");
   await check("unconnected code mode shows the GitHub connection page", "!document.getElementById('github-code-gate').hidden && document.getElementById('github-code-title').textContent === '连接至 GitHub 以使用编程' && document.getElementById('github-code-connect').textContent === '连接' && getComputedStyle(document.querySelector('#split > .chat')).display === 'none' && composerDisabled()");
   await evaluate("prompt.value='未绑定编程草稿'; createTask()");
@@ -243,21 +271,74 @@ try {
   await check("switching back restores work draft and attachment", "prompt.value === '工作草稿' && state.pending.length === 1 && state.pending[0].name === '工作附件.txt' && readHistory('')[0] === '工作输入历史'");
   await evaluate("openTask('work-chat')");
   await check("work conversation contains only its messages", "document.getElementById('transcript').textContent.includes('工作记录独有内容') && !document.getElementById('transcript').textContent.includes('编程记录独有内容')");
+  await check("work conversation hides the code changes badge", "document.getElementById('code-changes').hidden");
+  assert.ok(!requests.some(req => req.path === "/api/tasks/work-chat/changes"));
   await evaluate("goHome(); switchMode('code')");
   await check("code draft and attachment survive conversation navigation", "prompt.value === '编程草稿' && state.pending.length === 1 && state.pending[0].name === '编程附件.txt' && readHistory('')[0] === '编程输入历史'");
   await evaluate("openTask('work-chat')");
   await check("cross mode task cannot open into current mode", "!state.currentId && state.mode === 'code' && !document.getElementById('transcript').textContent.includes('工作记录独有内容')");
   await evaluate("clearBanner(); openTask('code-chat')");
   await check("code conversation contains only its messages", "document.getElementById('transcript').textContent.includes('编程记录独有内容') && !document.getElementById('transcript').textContent.includes('工作记录独有内容')");
+  for (let i = 0; i < 100 && await evaluate("codeChangesRequest !== null"); i++) await new Promise(resolve => setTimeout(resolve, 20));
+  await check("code changes badge presents the file total and colored line counts above the composer", `(() => {
+    const badge = document.getElementById('code-changes');
+    const [files, additions, deletions] = badge.children;
+    return !badge.hidden && badge.nextElementSibling.id === 'composer'
+      && badge.getBoundingClientRect().bottom < badge.nextElementSibling.getBoundingClientRect().top
+      && files.textContent === '17 个文件已更改' && additions.textContent === '+709' && deletions.textContent === '-37'
+      && getComputedStyle(additions).color === 'rgb(53, 213, 133)' && getComputedStyle(deletions).color === 'rgb(255, 102, 102)';
+  })()`);
+  for (const [width, height] of [[1280, 900], [320, 740]]) {
+    await cdp("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width < 600 });
+    await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+    await check("code changes badge fits the composer at " + width, `(() => {
+      const badge = document.getElementById('code-changes').getBoundingClientRect();
+      const composer = document.getElementById('composer').getBoundingClientRect();
+      return badge.left >= composer.left && badge.right <= composer.right && badge.bottom < composer.top;
+    })()`);
+    const screenshot = await cdp("Page.captureScreenshot", { format: "png" });
+    const file = path.join(temp, "code-changes-" + width + ".png");
+    fs.writeFileSync(file, Buffer.from(screenshot.data, "base64"));
+    console.log("Screenshot: " + file);
+  }
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  assert.ok(codeStreams.size > 0, "code chat stream is open");
+  codeChanges = { files: 2, additions: 8, deletions: 3 };
+  for (const stream of codeStreams) {
+    stream.write(`id: 2\ndata: ${JSON.stringify({ seq: 2, type: "tool_result", name: "mcp__github__push_files_0123456789ab", ok: true })}\n\n`);
+  }
+  for (let i = 0; i < 100 && !await evaluate("document.querySelector('.code-changes-additions').textContent === '+8'"); i++) await new Promise(resolve => setTimeout(resolve, 20));
+  await check("successful GitHub writes refresh the counts in place", "document.querySelector('.code-changes-files').textContent === '2 个文件已更改' && document.querySelector('.code-changes-deletions').textContent === '-3'");
+  await evaluate("selectRepository('org/second-project')");
+  await check("changing the project removes the previous project's badge", "document.getElementById('code-changes').hidden");
+  await evaluate("selectRepository('alice/private-project')");
   await evaluate("goHome(); createTask()");
   const codeCreate = requests.find(req => req.method === "POST" && req.path === "/api/tasks");
   assert.equal(JSON.parse(codeCreate.body).mode, "code");
   assert.equal(JSON.parse(codeCreate.body).repository, "org/second-project");
   await check("created task carries its selected repository", "state.task.repository === 'org/second-project' && document.getElementById('project-label').textContent === 'org/second-project'");
+  await check("new code conversations hide the badge until they have file changes", "document.getElementById('code-changes').hidden");
   await evaluate("selectRepository('alice/private-project')");
   await check("existing task can persist a new project", "state.task.repository === 'alice/private-project' && !state.repositorySaving");
   await check("changing repository immediately merges the chat into its project", "document.querySelectorAll('#task-list .task-project-group').length === 1 && document.querySelector('#task-list .task-project-count').textContent === '2' && document.querySelector('#task-list .task-project-group').getAttribute('aria-label') === 'alice/private-project' && document.querySelector('#task-list .task[aria-current=true]')");
-  await evaluate("selectRepository('')");
+  await evaluate("document.getElementById('project-trigger').click()");
+  for (let i = 0; i < 100 && !await evaluate("state.repositoryPage > 0 && !state.repositoriesLoading"); i++) await new Promise(resolve => setTimeout(resolve, 20));
+  await check("project picker marks the current repository", "document.querySelector('#project-list .project-option[aria-pressed=true]')?.textContent === 'alice/private-project'");
+  await cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await new Promise(resolve => setTimeout(resolve, 200));
+  await check("Escape closes the picker and updates its trigger", "!document.getElementById('project-menu').matches(':popover-open') && document.getElementById('project-trigger').getAttribute('aria-expanded') === 'false'");
+  await evaluate("document.getElementById('project-trigger').click()");
+  for (let i = 0; i < 100 && !await evaluate("state.repositoryPage > 0 && !state.repositoriesLoading"); i++) await new Promise(resolve => setTimeout(resolve, 20));
+  await new Promise(resolve => setTimeout(resolve, 200));
+  const selectedProjectScreenshot = await cdp("Page.captureScreenshot", { format: "png" });
+  const selectedProjectFile = path.join(temp, "code-project-selected.png");
+  fs.writeFileSync(selectedProjectFile, Buffer.from(selectedProjectScreenshot.data, "base64"));
+  console.log("Screenshot: " + selectedProjectFile);
+  await evaluate("document.getElementById('project-search').value='no-matching-repository'; renderRepositories()");
+  await check("empty search keeps the clear project action available", "!document.querySelector('#project-list .project-option') && document.getElementById('project-status').textContent.includes('没有匹配') && !document.getElementById('project-clear').disabled && document.getElementById('project-clear').getBoundingClientRect().height > 0");
+  await evaluate("document.getElementById('project-clear').click()");
+  for (let i = 0; i < 100 && await evaluate("state.repositorySaving"); i++) await new Promise(resolve => setTimeout(resolve, 20));
   await check("clearing a project updates task and label", "state.task.repository === '' && document.getElementById('project-label').textContent === '选择项目'");
   await check("clearing repository immediately moves the chat to unassigned", "document.querySelectorAll('#task-list .task-project-group').length === 2 && document.querySelector('#task-list .task-project-group:last-child').getAttribute('aria-label') === '未选择项目' && document.querySelector('#task-list .task-project-group:last-child .task[aria-current=true]')");
   await evaluate("selectRepository('alice/private-project')");
@@ -302,7 +383,7 @@ try {
   }
   await check("reload restores selected mode and isolated list", "state.mode === 'code' && state.tasks.length === 2 && state.tasks.every(task => task.mode === 'code') && document.querySelector('.home-mode-switch [data-mode=code]').getAttribute('aria-pressed') === 'true'");
   await check("reload restores saved project grouping", "document.querySelectorAll('#task-list .task-project-group').length === 1 && document.querySelector('#task-list .task-project-group').getAttribute('aria-label') === 'alice/private-project' && document.querySelector('#task-list .task-project-count').textContent === '2'");
-  for (const [width, height] of [[320, 740], [390, 844], [393, 852], [768, 1024], [844, 390], [1280, 480], [1280, 900]]) {
+  for (const [width, height] of [[320, 740], [390, 844], [393, 852], [768, 1024], [844, 390], [1280, 480], [1280, 900], [1920, 1080]]) {
     await cdp("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width <= 800 });
     await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
     await check(`mode switch occupies mobile logo position at ${width}x${height}`, `(() => {
@@ -322,7 +403,7 @@ try {
       const slider = getComputedStyle(capsule, '::before');
       const sliderWidth = parseFloat(slider.width);
       const sliderHeight = parseFloat(slider.height);
-      return Math.abs(sliderWidth - (rect.width - 4) / 2) < 1
+      return Math.abs(sliderWidth - (rect.width - 4) / 3) < 1
         && Math.abs(sliderHeight - (rect.height - 4)) < 1
         && rect.left >= 0 && rect.right <= innerWidth
         && rect.bottom <= document.querySelector('.hero').getBoundingClientRect().top
@@ -339,8 +420,34 @@ try {
       await new Promise(resolve => setTimeout(resolve, 260));
       const end = new DOMMatrix(getComputedStyle(capsule, '::before').transform).m41;
       return mid > Math.min(start, end) && mid < Math.max(start, end)
-        && Math.abs(end - (next === 'code' ? (capsule.clientWidth - 4) / 2 : 0)) < 1;
+        && Math.abs(end - (next === 'code' ? (capsule.clientWidth - 4) / 3 : 0)) < 1;
     })()`);
+    await check(`Nami keeps the subscription offer centered and reachable at ${width}x${height}`, `(async () => {
+      const capsule = document.querySelector('.home-mode-switch');
+      const button = capsule.querySelector('[data-mode=nami]');
+      button.click();
+      await new Promise(resolve => setTimeout(resolve, 260));
+      const slider = getComputedStyle(capsule, '::before');
+      const notice = document.getElementById('nami-notice');
+      const area = notice.getBoundingClientRect();
+      const content = notice.querySelector('.nami-content').getBoundingClientRect();
+      const purchase = document.getElementById('nami-purchase');
+      purchase.scrollIntoView({ block: 'nearest' });
+      const purchaseBounds = purchase.getBoundingClientRect();
+      return Math.abs(new DOMMatrix(slider.transform).m41 - 2 * parseFloat(slider.width)) < 1
+        && Math.abs(content.left + content.width / 2 - area.left - area.width / 2) < 1
+        && content.top >= capsule.getBoundingClientRect().bottom
+        && purchaseBounds.top >= area.top && purchaseBounds.bottom < area.bottom + 1
+        && notice.scrollWidth === notice.clientWidth && document.documentElement.scrollWidth === innerWidth
+        && !document.getElementById('nami-purchase-status').textContent;
+    })()`);
+    if (width === 1920 || width === 390) {
+      const screenshot = await cdp("Page.captureScreenshot", { format: "png" });
+      const file = path.join(temp, `nami-subscription-${width}.png`);
+      fs.writeFileSync(file, Buffer.from(screenshot.data, "base64"));
+      console.log("Screenshot: " + file);
+    }
+    await evaluate("switchMode(state.mode)");
   }
   await evaluate("goHome(); switchMode('code')");
   await evaluate("openTask('code-chat')");
@@ -393,6 +500,22 @@ try {
   await cdp("Page.navigate", { url: "http://127.0.0.1:" + server.address().port + "/?github=connected" });
   for (let i = 0; i < 100 && !await evaluate("document.getElementById('app')?.getAttribute('aria-busy') === 'false'"); i++) await new Promise(resolve => setTimeout(resolve, 20));
   await check("authorization returns to unlocked programming without opening settings", "state.mode === 'code' && state.github.connected && document.getElementById('github-code-gate').hidden && !composerDisabled() && !location.search && !document.getElementById('settings-dialog')");
+  superMika = true;
+  await cdp("Page.reload");
+  for (let i = 0; i < 100 && !await evaluate("document.getElementById('app')?.getAttribute('aria-busy') === 'false' && state.account?.supermika"); i++) await new Promise(resolve => setTimeout(resolve, 20));
+  await evaluate("switchMode('nami')");
+  await check("SuperMika opens the Nami composer and can select Ultra", `state.mode === 'nami'
+    && document.getElementById('nami-notice').hidden
+    && !document.getElementById('model-option-ultra').hidden
+    && getComputedStyle(document.getElementById('split')).display !== 'none'
+    && !composerDisabled()`);
+  await evaluate("modelSelect.value = ultraModel; modelSelect.dispatchEvent(new Event('change')); createTask()");
+  const namiRequest = requests.findLast(req => req.path === "/api/tasks" && req.method === "POST");
+  assert.equal(JSON.parse(namiRequest.body).mode, "nami");
+  assert.equal(JSON.parse(namiRequest.body).model, "gpt-6.2-sol");
+  await cdp("Page.reload");
+  for (let i = 0; i < 100 && !await evaluate("document.getElementById('app')?.getAttribute('aria-busy') === 'false' && state.account?.supermika"); i++) await new Promise(resolve => setTimeout(resolve, 20));
+  await check("Nami reload restores only Nami history", "state.mode === 'nami' && state.tasks.length === 1 && state.tasks[0].mode === 'nami'");
   assert.deepEqual(errors, [], "no uncaught frontend errors");
   console.log("PASS no uncaught frontend errors");
 } finally {

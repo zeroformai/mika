@@ -84,6 +84,61 @@ func TestCompletionRecoveryDoesNotReplayCompletedWrite(t *testing.T) {
 	}
 }
 
+func TestLiteIndexlessToolCallsExecuteAndReplay(t *testing.T) {
+	var requests atomic.Int32
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, "data: "+`{"choices":[{"delta":{"tool_calls":[{"id":"a","type":"function","function":{"name":"list_dir","arguments":"{\"path\":\".\"}"}}]}}]}`+"\n")
+			io.WriteString(w, "data: "+`{"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[{"id":"b","type":"function","function":{"name":"list_dir","arguments":"{\"path\":\"src\"}"}}]}}]}`+"\ndata: [DONE]\n")
+			return
+		}
+		var body struct{ Messages []oaiMessage }
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		if len(body.Messages) != 5 {
+			t.Errorf("messages = %d, want system, user, assistant and two tool results", len(body.Messages))
+		} else {
+			calls := body.Messages[2].ToolCalls
+			if len(calls) != 2 || calls[0].ID != "a" || calls[1].ID != "b" {
+				t.Errorf("calls lost their identities: %+v", calls)
+			}
+			for i, id := range []string{"a", "b"} {
+				result := body.Messages[3+i]
+				if result.Role != "tool" || result.ToolCallID != id {
+					t.Errorf("tool result %d = %+v", i, result)
+				}
+			}
+		}
+		io.WriteString(w, `{"choices":[{"message":{"content":"done"}}]}`)
+	}))
+	defer llm.Close()
+	a := testAgent(t, llm.URL, 4)
+	if err := os.Mkdir(filepath.Join(a.cfg.Workspace, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a.runTurn(t.Context(), "list both directories")
+	var calls, results int
+	for _, event := range a.log.After(0) {
+		switch event.Type {
+		case protocol.TypeError, protocol.TypeRetry:
+			t.Fatalf("unexpected recovery: %+v", event)
+		case protocol.TypeToolCall:
+			calls++
+		case protocol.TypeToolResult:
+			results++
+			if event.OK == nil || !*event.OK {
+				t.Fatalf("tool failed: %+v", event)
+			}
+		}
+	}
+	if requests.Load() != 2 || calls != 2 || results != 2 {
+		t.Fatalf("requests=%d calls=%d results=%d", requests.Load(), calls, results)
+	}
+}
+
 func TestCodingToolFailureRecoveryIsBoundedAndModeSpecific(t *testing.T) {
 	for _, mode := range []string{"work", "code"} {
 		t.Run(mode, func(t *testing.T) {

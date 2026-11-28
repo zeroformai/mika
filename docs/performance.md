@@ -72,3 +72,35 @@ go test ./internal/agent -run '^$' -bench 'Benchmark(AgentComplete|StreamToolArg
 `go test ./internal/... ./cmd/... -count=1`、`go vet ./internal/... ./cmd/...`、`go build ./cmd/...` 通过。
 
 本次修改需要重新构建 `mika-agent:local`；新任务随后生效，已有任务停止再恢复后生效。
+
+## 只读工具并发与 Shell 输出缓冲（2026-11-06）
+
+同一响应中的连续内置只读工具现在按最多 4 个一批并发执行，范围限于 `read_file`、`read_tool_result`、`list_dir`、`search`、`web_search`。Shell、写文件、编辑文件、打包、MCP 和未知工具均作为顺序边界，避免跨写入读取及副作用重排。系统提示词引导模型在同一响应中提交独立读取和搜索，减少模型往返。
+
+工作线程只返回结果，不修改会话或写事件。每批结束后按原调用顺序成对写入事件并逐条保存会话，兼容现有页面和日志读取方式。收到引导或取消后，尚未启动的调用生成跳过结果；已启动的工具仍须退出，所有工具结果写入后才注入新指令。跳过调用不触发工具失败自动恢复。现有工具自身的取消能力及超时仍适用。
+
+Shell 原先使用无限增长的 `bytes.Buffer`，在命令退出后才裁剪输出；现在标准输出和错误输出各最多保留输出上限加 1 字节，默认各 32,769 字节，之后继续排空管道并丢弃内容。额外 1 字节用于识别截断，最终 UTF-8 预览、截断标记、成功状态与退出错误沿用原有逻辑，不因缓冲区已满而中断命令。
+
+Windows/amd64、Go 1.27.3、AMD Ryzen AI MAX+ PRO 395 本地基准（`-benchtime=300ms -count=2`）：
+
+| 场景 | 串行或无限缓冲 | 并发或有限缓冲 |
+| --- | --- | --- |
+| 8 次查询，各模拟等待 20ms，包含事件写入和逐条保存会话 | 179.9–181.6ms | 55.5–55.8ms |
+| 写入 32MiB 输出，单次缓冲分配 | 67.08MB | 82KB |
+| 同上，缓冲写入耗时 | 3.27–3.28ms | 10.2–10.4µs |
+
+查询基准在相同调度入口逐次提交与整批提交间比较，不连接搜索服务或模型。输出基准只模拟向缓冲区分片写入，不包含子进程、管道和终端处理，超限字节直接丢弃。以上不代表真实搜索、模型响应或整个任务的加速比例。
+
+复测命令：
+
+```powershell
+go test ./internal/agent -run '^$' -bench 'Benchmark(ToolReadBatch|ShellOutputCapture)$' -benchmem -benchtime=300ms -count=2
+go test ./internal/agent -run 'Test(ToolBatch|SkippedToolBatch|CappedOutput|BashOutput)' -count=10
+go test ./internal/... ./cmd/... -count=1
+go vet ./internal/... ./cmd/...
+go build ./cmd/...
+```
+
+回归覆盖并发上限、反向完成时的事件配对与持久化顺序、读写边界、执行中引导和取消、待执行写入跳过，以及子进程分别向 stdout/stderr 写入 16MiB 后正常保留退出码。上述 Windows 检查均通过，Windows 跳过真实 Bash 用例；另在本机临时 `golang:1.27.3-bookworm` Linux 容器中通过 `go test -race ./internal/agent -count=1 -timeout=120s`，包含真实 Bash 的大量双流输出、失败退出、UTF-8 截断与短输出兼容用例。Linux 验证使用只读源码及模块缓存挂载并禁用网络，没有重建生产镜像或重启已有任务。
+
+重新构建 Agent 镜像后，新任务使用新实现，已有任务停止再恢复后生效。

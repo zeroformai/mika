@@ -15,6 +15,8 @@ const chrome = process.env.CHROME_PATH || [
 ].find(file => fs.existsSync(file));
 assert.ok(chrome, "Chrome/Edge is required");
 let mode = "five_hour";
+let ultraOnly = false;
+let liteDisabled = false;
 let rejectUsage = false;
 let rejectNextCreate = false;
 let rejectNextMessage = false;
@@ -66,7 +68,7 @@ const server = http.createServer(async (req, res) => {
       if (rejectNextMessage) { rejectNextMessage = false; mode = "five_hour"; reject(res); return; }
       res.writeHead(202).end(JSON.stringify({ status: "accepted" })); return;
     }
-    const data = url.pathname === "/api/me" ? { id: "test", username: "Mika", email: "test@example.com" }
+    const data = url.pathname === "/api/me" ? { id: "test", username: "Mika", email: "test@example.com", ultra_only: ultraOnly, lite_disabled: liteDisabled }
       : url.pathname === "/api/health" ? { docker: "ok", model: "configured" }
       : url.pathname === "/api/tasks" ? { tasks: [task] }
       : url.pathname === "/api/tasks/" + task.id ? { task, events, busy: false }
@@ -135,7 +137,7 @@ try {
   await check("draft remains editable and send is disabled", "prompt.value === '保留我的草稿' && !prompt.disabled && document.getElementById('send').disabled");
   await evaluate("modelSelect.value = 'iceman-contributor-free'; modelSelect.dispatchEvent(new Event('change', { bubbles: true }))");
   await check("Lite unlocks home creation and sending with exhausted allowance", "document.getElementById('quota-notice').hidden && !document.getElementById('new-task').disabled && !document.getElementById('new-task-mobile').disabled && !document.getElementById('send').disabled");
-  await evaluate("modelSelect.value = 'deepseek-v4.1-flash'; modelSelect.dispatchEvent(new Event('change', { bubbles: true }))");
+  await evaluate("modelSelect.value = proModel; modelSelect.dispatchEvent(new Event('change', { bubbles: true }))");
   await check("switching back to Pro restores exhausted controls and keeps draft", "!document.getElementById('quota-notice').hidden && document.getElementById('send').disabled && prompt.value === '保留我的草稿'");
   await screenshot("quota-notice-home");
   await evaluate("openTask('quota-chat')");
@@ -200,6 +202,49 @@ try {
   await evaluate("goHome(); createTask()");
   assert.equal(createCalls, 2, "Lite creates through exhausted allowance");
   assert.equal(lastCreateModel, "iceman-contributor-free", "creation sends selected model for server quota admission");
+  ultraOnly = true;
+  mode = "five_hour";
+  await cdp("Page.reload");
+  await wait("document.getElementById('app')?.getAttribute('aria-busy') === 'false' && state.account?.ultra_only");
+  await evaluate("document.getElementById('model-trigger').click()");
+  await check("Ultra-only mode overrides saved Lite and only offers Ultra", `selectedModel() === ultraModel
+    && document.getElementById('model-value').textContent === 'Ultra'
+    && document.querySelectorAll('#model-menu [role=option]:not([hidden])').length === 1
+    && document.getElementById('model-trigger').getAttribute('aria-activedescendant') === 'model-option-ultra'`);
+  await check("Ultra-only quota notice omits the Lite fallback", "!document.getElementById('quota-notice').hidden && !document.getElementById('quota-notice-description').textContent.includes('Lite')");
+  await evaluate("goHome(); modelSelect.value = proModel; modelSelect.dispatchEvent(new Event('change', { bubbles: true }))");
+  await check("a stale model selection cannot change Ultra or overwrite the saved preference", "modelSelect.value === ultraModel && readSavedModel() === 'iceman-contributor-free'");
+  mode = "healthy";
+  await evaluate("refreshUsage()");
+  await evaluate("createTask()");
+  assert.equal(createCalls, 3);
+  assert.equal(lastCreateModel, await evaluate("ultraModel"));
+  ultraOnly = false;
+  liteDisabled = true;
+  mode = "five_hour";
+  await evaluate("localStorage.setItem(modelStorageKey, 'gpt-6.2-astra')");
+  await cdp("Page.reload");
+  await wait("document.getElementById('app')?.getAttribute('aria-busy') === 'false' && state.account?.lite_disabled");
+  await evaluate("document.getElementById('model-trigger').click()");
+  await check("a saved Astra selection falls back to Pro while Lite is paused", `selectedModel() === 'gpt-6.1-terra'
+    && document.getElementById('model-option-lite').hidden
+    && !document.getElementById('model-option-pro').hidden
+    && document.getElementById('model-option-ultra').hidden
+    && !document.getElementById('model-option-astra')
+    && !Array.from(modelSelect.options).some(option => option.value === 'gpt-6.2-astra')
+    && document.getElementById('model-value').textContent === 'Pro'
+    && !document.getElementById('quota-notice').hidden
+    && document.getElementById('new-task').disabled`);
+  await evaluate("createTask()");
+  assert.equal(createCalls, 3, "Pro cannot create with exhausted allowance");
+  mode = "healthy";
+  await evaluate("refreshUsage()");
+  await evaluate("createTask()");
+  assert.equal(createCalls, 4);
+  assert.equal(lastCreateModel, "gpt-6.1-terra");
+  await evaluate("prompt.value = 'Pro message'; prompt.dispatchEvent(new Event('input')); sendMessage()");
+  assert.equal(messageCalls, 3);
+  assert.equal(lastMessageModel, "gpt-6.1-terra");
   assert.deepEqual(errors, [], "no uncaught frontend errors");
   console.log("PASS no uncaught frontend errors");
   console.log("Screenshots: " + temp);

@@ -9,6 +9,7 @@ const statusLabel = {
 
 const state = {
   mode: "work",
+  namiSelected: false,
   github: null,
   githubRequest: null,
   githubRevision: 0,
@@ -53,6 +54,7 @@ const state = {
   stopping: false,
   renaming: false,
   taskQuery: "",
+  taskSearchFilter: "all",
   importWhere: "composer",
   computerOpen: false,
   computerTab: "terminal",
@@ -95,18 +97,29 @@ let panelLoadAttempt = 0;
 
 let transcriptSig = "";
 let taskSearchSig = "";
+let taskSearchCloseAnimation = null;
 let taskLoadVersion = 0;
 let taskRefreshVersion = 0;
 let waitCarousel = null;
 let waitSourcesVersion = 0;
 let messageCopyFrame = 0;
 let promptSize = null;
+let codeChangesRequest = null;
+let codeChanges = null;
+const githubFileWrite = /^mcp__github__(push_files|create_or_update_file|delete_file)_[0-9a-f]{12}$/;
 
 const banner = document.getElementById("banner");
 const prompt = document.getElementById("prompt");
+const desktopWork = window.mikaDesktop ? {
+  id: "desktop-" + crypto.randomUUID(), events: [], history: [], folder: "", progress: "", busy: false, choosing: false,
+} : null;
 const modelSelect = document.getElementById("model");
 const modelStorageKey = "mika-model";
-const modelIDs = ["iceman-contributor-free", "deepseek-v4.1-flash", "gpt-6.1-sol"];
+const liteModel = document.getElementById("model-option-lite").dataset.model;
+const proModel = document.getElementById("model-option-pro").dataset.model;
+const ultraModel = document.getElementById("model-option-ultra").dataset.model;
+let ultraOnly = false;
+let liteDisabled = false;
 const drafts = {};
 
 const draftPrefix = "mika-draft:";
@@ -194,17 +207,46 @@ function storageRemove(key) {
   buttons.forEach((button) => button.addEventListener("click", () => switchMode(button.dataset.mode)));
 })();
 
+document.getElementById("nami-purchase").addEventListener("click", () => {
+  const status = document.getElementById("nami-purchase-status");
+  status.textContent = "SuperMika 订阅暂未开放。";
+  status.scrollIntoView({ block: "nearest" });
+});
+
 function syncModeSelection() {
-  document.getElementById("workspace").dataset.mode = state.mode;
+  const mode = state.namiSelected ? "nami" : state.mode;
+  const workspace = document.getElementById("workspace");
+  workspace.dataset.mode = mode;
+  workspace.classList.toggle("is-nami-locked", state.namiSelected);
+  document.getElementById("nami-notice").hidden = !state.namiSelected;
   document.querySelectorAll(".home-mode-switch button").forEach((button) => {
-    button.setAttribute("aria-pressed", String(button.dataset.mode === state.mode));
+    button.setAttribute("aria-pressed", String(button.dataset.mode === mode));
     button.disabled = Boolean(state.creating || state.sending || state.uploading);
   });
 }
 
 async function switchMode(mode) {
-  if (!["work", "code"].includes(mode) || mode === state.mode || state.currentId || state.loadingTaskId
+  if (!["work", "code", "nami"].includes(mode) || state.currentId || state.loadingTaskId
       || state.creating || state.sending || state.uploading) return;
+  if (mode === "nami" && state.account?.supermika !== true) {
+    if (state.namiSelected) return;
+    document.getElementById("model-menu").hidePopover();
+    document.getElementById("project-menu").hidePopover();
+    document.getElementById("nami-purchase-status").textContent = "";
+    state.namiSelected = true;
+    syncModeSelection();
+    document.getElementById("nami-notice").scrollTop = 0;
+    return;
+  }
+  if (mode === state.mode) {
+    if (state.namiSelected) {
+      state.namiSelected = false;
+      syncModeSelection();
+      fitPrompt();
+    }
+    return;
+  }
+  state.namiSelected = false;
   stashDraft();
   if (state.draftTimer) window.clearTimeout(state.draftTimer);
   state.draftTimer = 0;
@@ -226,7 +268,7 @@ async function switchMode(mode) {
 }
 
 function codeNeedsGitHub() {
-  return state.mode === "code" && state.github?.connected !== true;
+  return state.mode === "code" && !isDesktopWork() && state.github?.connected !== true;
 }
 
 function setGitHubConnection(data) {
@@ -322,7 +364,7 @@ document.getElementById("github-code-connect").addEventListener("click", async (
 
 function renderCodeTools() {
   const tools = document.getElementById("code-composer-tools");
-  tools.hidden = state.mode !== "code" || codeNeedsGitHub();
+  tools.hidden = isDesktopWork() || state.mode !== "code" || codeNeedsGitHub();
   tools.inert = tools.hidden;
   const repository = state.currentId ? state.task?.repository || "" : state.projectRepository;
   const trigger = document.getElementById("project-trigger");
@@ -335,11 +377,50 @@ function renderCodeTools() {
   if (tools.hidden || trigger.disabled) document.getElementById("project-menu").hidePopover();
 }
 
+function renderCodeChanges() {
+  const summary = document.getElementById("code-changes");
+  const counts = codeChanges?.id === state.currentId && codeChanges?.repository === (state.task?.repository || "")
+    ? codeChanges.counts : null;
+  const visible = state.mode === "code" && !codeNeedsGitHub() && !state.loadingTaskId && counts?.files > 0;
+  summary.hidden = !visible;
+  if (!visible) return;
+  const label = counts.files + " 个文件已更改";
+  const parts = summary.children;
+  if (parts[0].textContent !== label) parts[0].textContent = label;
+  if (parts[1].textContent !== "+" + counts.additions) parts[1].textContent = "+" + counts.additions;
+  if (parts[2].textContent !== "-" + counts.deletions) parts[2].textContent = "-" + counts.deletions;
+}
+
+async function refreshCodeChanges() {
+  codeChangesRequest?.abort();
+  codeChangesRequest = null;
+  const id = state.currentId;
+  if (!id || state.loadingTaskId || state.mode !== "code" || codeNeedsGitHub()) return;
+  const version = taskLoadVersion;
+  const repository = state.task?.repository || "";
+  const request = new AbortController();
+  codeChangesRequest = request;
+  try {
+    const counts = await api("/api/tasks/" + id + "/changes", { signal: request.signal, cache: "no-store" });
+    if (request.signal.aborted || version !== taskLoadVersion || id !== state.currentId || repository !== (state.task?.repository || "")) return;
+    const transcript = document.getElementById("transcript");
+    const pinned = nearBottom(transcript);
+    codeChanges = { id, repository, counts };
+    renderCodeChanges();
+    if (pinned) transcript.scrollTop = transcript.scrollHeight;
+    renderJump();
+  } catch {
+    // Keep the last successful summary if GitHub is temporarily unavailable.
+  } finally {
+    if (codeChangesRequest === request) codeChangesRequest = null;
+  }
+}
+
 function positionProjectMenu() {
   const menu = document.getElementById("project-menu");
   if (!menu.matches(":popover-open")) return;
   const rect = document.getElementById("project-trigger").getBoundingClientRect();
-  menu.style.width = Math.min(380, window.innerWidth - 24) + "px";
+  menu.style.width = Math.min(340, window.innerWidth - 24) + "px";
   menu.style.left = Math.max(12, Math.min(rect.left, window.innerWidth - menu.offsetWidth - 12)) + "px";
   const above = rect.top - 16;
   const below = window.innerHeight - rect.bottom - 16;
@@ -355,6 +436,9 @@ function renderRepositories() {
   const query = document.getElementById("project-search").value.trim().toLowerCase();
   const selected = state.currentId ? state.task?.repository : state.projectRepository;
   const matches = state.repositories.filter(repo => repo.full_name.toLowerCase().includes(query));
+  const clear = document.getElementById("project-clear");
+  clear.setAttribute("aria-pressed", String(!selected));
+  clear.disabled = state.repositorySaving;
   list.setAttribute("aria-busy", String(state.repositoriesLoading));
   list.replaceChildren();
   const option = (name, label, isPrivate = false) => {
@@ -365,7 +449,10 @@ function renderRepositories() {
     button.disabled = state.repositorySaving;
     button.title = label;
     button.setAttribute("aria-label", label + (isPrivate ? "，私有仓库" : ""));
+    const folder = iconElement("folder");
+    if (folder) { button.append(folder); finishIcon(folder); }
     const title = document.createElement("span");
+    title.className = "project-option-label";
     title.textContent = label;
     button.append(title);
     if (isPrivate) {
@@ -380,7 +467,6 @@ function renderRepositories() {
     button.addEventListener("click", () => selectRepository(name));
     list.append(button);
   };
-  if (!query) option("", "不选择项目");
   for (const repo of matches) option(repo.full_name, repo.full_name, repo.private);
   if (state.repositoriesLoading) {
     const skeleton = document.createElement("div");
@@ -441,7 +527,10 @@ async function selectRepository(repository) {
       const data = await api("/api/tasks/" + taskId + "/repository", {
         method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ repository }),
       });
-      if (state.currentId === taskId) state.task = { ...state.task, ...data.task };
+      if (state.currentId === taskId) {
+        state.task = { ...state.task, ...data.task };
+        void refreshCodeChanges();
+      }
       const item = state.tasks.find(task => task.id === taskId);
       if (item) Object.assign(item, data.task);
       renderTasks();
@@ -461,12 +550,13 @@ document.getElementById("project-menu").addEventListener("toggle", event => {
 });
 document.getElementById("project-search").addEventListener("input", renderRepositories);
 document.getElementById("project-more").addEventListener("click", () => loadRepositories());
+document.getElementById("project-clear").addEventListener("click", () => selectRepository(""));
 window.addEventListener("resize", positionProjectMenu);
 document.getElementById("code-files").addEventListener("click", () => chooseFiles("composer"));
 document.getElementById("code-computer").addEventListener("click", toggleComputer);
 
 function homeDraftID(id) {
-  return id || (state.mode === "code" ? "home:code" : "");
+  return id || (state.mode === "work" ? "" : "home:" + state.mode);
 }
 
 function readStoredJSON(key, fallback) {
@@ -501,6 +591,7 @@ function seenKey(id) {
 }
 
 function saveDraftToStorage(id) {
+  if (id === desktopWork?.id) return;
   storageSet(draftKey(id), prompt.value);
 }
 
@@ -513,6 +604,7 @@ function scheduleDraftSave() {
 }
 
 function readHistory(id) {
+  if (id === desktopWork?.id) return desktopWork.history.slice();
   const list = readStoredJSON(historyKey(id), []);
   if (!Array.isArray(list)) return [];
   return list.filter((item) => typeof item === "string" && item.trim()).slice(-maxHistoryItems);
@@ -525,7 +617,8 @@ function pushHistory(id, text) {
   if (list[list.length - 1] !== content) {
     list.push(content);
     while (list.length > maxHistoryItems) list.shift();
-    writeStoredJSON(historyKey(id), list);
+    if (id === desktopWork?.id) desktopWork.history = list;
+    else writeStoredJSON(historyKey(id), list);
   }
   state.historyIndex = -1;
   state.historyDraft = "";
@@ -573,7 +666,9 @@ function fillPrompt(text) {
 }
 
 function selectedModel() {
-  return modelIDs.includes(modelSelect.value) ? modelSelect.value : "deepseek-v4.1-flash";
+  if (ultraOnly) return ultraModel;
+  const option = modelSelect.selectedOptions[0];
+  return option && !option.disabled ? option.value : proModel;
 }
 
 function readSavedModel() {
@@ -592,11 +687,10 @@ function rememberModel(model) {
   }
 }
 
-if (modelIDs.includes(readSavedModel())) modelSelect.value = readSavedModel();
-bindModelPicker();
 bindSidebar();
 bindAccountMenu();
 bindLogoutConfirmation();
+bindSponsorDialog();
 document.getElementById("settings-trigger").addEventListener("click", () => openSettings());
 document.getElementById("quota-notice-usage").addEventListener("click", () => openSettings("usage"));
 bindPasswordSecurityReminder();
@@ -842,6 +936,62 @@ function bindLogoutConfirmation() {
   });
 }
 
+function bindSponsorDialog() {
+  const dialog = document.getElementById("sponsor-dialog");
+  const code = document.getElementById("sponsor-code");
+  const image = document.getElementById("sponsor-image");
+  const skeleton = document.getElementById("sponsor-skeleton");
+  const error = document.getElementById("sponsor-error");
+  const status = document.getElementById("sponsor-status");
+  let loaded = false;
+  let loading = false;
+
+  function loadCode() {
+    if (loaded || loading) return;
+    loading = true;
+    image.hidden = true;
+    error.hidden = true;
+    skeleton.hidden = false;
+    code.setAttribute("aria-busy", "true");
+    status.textContent = "正在加载赞赏码…";
+    image.src = "/appreciation-code.png?v=1";
+  }
+
+  image.addEventListener("load", () => {
+    loaded = true;
+    loading = false;
+    skeleton.hidden = true;
+    image.hidden = false;
+    code.setAttribute("aria-busy", "false");
+    status.textContent = "赞赏码已加载，请使用微信扫码。";
+  });
+  image.addEventListener("error", () => {
+    loading = false;
+    skeleton.hidden = true;
+    error.hidden = false;
+    code.setAttribute("aria-busy", "false");
+    status.textContent = "赞赏码加载失败，请重试。";
+  });
+  document.getElementById("sponsor-trigger").addEventListener("click", () => {
+    closeAccountMenu(true);
+    closeSidebar();
+    if (!dialog.open) dialog.showModal();
+    loadCode();
+  });
+  document.getElementById("sponsor-retry").addEventListener("click", loadCode);
+  document.getElementById("sponsor-close").addEventListener("click", () => dialog.close());
+  dialog.addEventListener("click", (event) => {
+    if (event.target !== dialog) return;
+    const rect = dialog.getBoundingClientRect();
+    if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) dialog.close();
+  });
+  dialog.addEventListener("close", () => {
+    const target = window.matchMedia("(max-width: 800px)").matches
+      ? document.getElementById("sidebar-toggle") : document.getElementById("account-trigger");
+    target.focus({ preventScroll: true });
+  });
+}
+
 function closeAccountMenu(restoreFocus = false) {
   const menu = document.getElementById("account-menu");
   if (!menu.matches(":popover-open")) return false;
@@ -948,6 +1098,81 @@ function bindSidebar() {
   });
   mobile.addEventListener("change", syncLayout);
   syncLayout();
+  bindSidebarResize();
+}
+
+function bindSidebarResize() {
+  const app = document.getElementById("app");
+  const sidebar = document.getElementById("sidebar");
+  const handle = document.getElementById("sidebar-resizer");
+  const mobile = window.matchMedia("(max-width: 800px)");
+  const storageKey = "mika-sidebar-width";
+  const minWidth = 220;
+  const savedWidth = Number(storageGet(storageKey));
+  let preferredWidth = Number.isFinite(savedWidth) && savedWidth > 0 ? savedWidth : null;
+  let drag = null;
+
+  function maxWidth() {
+    return Math.min(480, Math.floor(window.innerWidth * 0.4));
+  }
+
+  function syncWidth() {
+    if (preferredWidth !== null) {
+      app.style.setProperty("--sidebar-width", preferredWidth + "px");
+    }
+    if (mobile.matches) return;
+    handle.setAttribute("aria-valuemax", String(maxWidth()));
+    handle.setAttribute("aria-valuenow", String(Math.round(sidebar.getBoundingClientRect().width)));
+  }
+
+  function setWidth(width) {
+    preferredWidth = Math.round(Math.max(minWidth, Math.min(maxWidth(), width)));
+    syncWidth();
+  }
+
+  function finishDrag() {
+    if (!drag) return;
+    const pointerId = drag.pointerId;
+    drag = null;
+    document.body.classList.remove("is-resizing-sidebar");
+    if (handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId);
+    if (preferredWidth !== null) storageSet(storageKey, String(preferredWidth));
+  }
+
+  handle.addEventListener("pointerdown", (event) => {
+    if (mobile.matches || !event.isPrimary || event.button !== 0 || drag) return;
+    event.preventDefault();
+    drag = { pointerId: event.pointerId, startX: event.clientX, startWidth: sidebar.getBoundingClientRect().width };
+    handle.setPointerCapture(event.pointerId);
+    handle.focus({ preventScroll: true });
+    closeAccountMenu();
+    document.getElementById("project-menu").hidePopover();
+    document.body.classList.add("is-resizing-sidebar");
+  });
+  handle.addEventListener("pointermove", (event) => {
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    setWidth(drag.startWidth + event.clientX - drag.startX);
+  });
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    handle.addEventListener(type, (event) => {
+      if (drag && event.pointerId === drag.pointerId) finishDrag();
+    });
+  }
+  handle.addEventListener("keydown", (event) => {
+    if (mobile.matches || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const step = event.shiftKey ? 40 : 10;
+    const currentWidth = sidebar.getBoundingClientRect().width;
+    setWidth(event.key === "Home" ? minWidth : event.key === "End" ? maxWidth()
+      : currentWidth + (event.key === "ArrowLeft" ? -step : step));
+    storageSet(storageKey, String(preferredWidth));
+  });
+  window.addEventListener("blur", finishDrag);
+  window.addEventListener("resize", () => {
+    finishDrag();
+    syncWidth();
+  });
+  syncWidth();
 }
 
 function openSidebar() {
@@ -971,7 +1196,19 @@ function bindModelPicker() {
   const trigger = document.getElementById("model-trigger");
   const menu = document.getElementById("model-menu");
   const value = document.getElementById("model-value");
-  const options = [...menu.querySelectorAll("[role='option']")];
+  const saved = readSavedModel();
+  const modelDisabled = (model) => ultraOnly ? model !== ultraModel :
+    (liteDisabled && model === liteModel) || (model === ultraModel && state.account?.supermika !== true);
+  for (const option of modelSelect.options) {
+    option.disabled = modelDisabled(option.value);
+  }
+  if (Array.from(modelSelect.options).some(option => option.value === saved && !option.disabled)) modelSelect.value = saved;
+  modelSelect.value = selectedModel();
+  const options = [...menu.querySelectorAll("[role='option']")].filter(option => {
+    option.hidden = modelDisabled(option.dataset.model);
+    if (option.hidden) option.setAttribute("aria-selected", "false");
+    return !option.hidden;
+  });
   const composer = document.getElementById("composer");
   const glow = composer.querySelector(".ultra-composer-glow");
   const glowPath = glow.querySelector(".ultra-shadow-path");
@@ -1026,7 +1263,7 @@ function bindModelPicker() {
 
   function syncSelection() {
     value.textContent = modelSelect.selectedOptions[0].textContent;
-    const isUltra = selectedModel() === "gpt-6.1-sol";
+    const isUltra = selectedModel() === ultraModel;
     const wasUltra = composer.classList.contains("is-ultra");
     value.classList.toggle("is-ultra", isUltra);
     composer.classList.toggle("is-ultra", isUltra);
@@ -1090,7 +1327,8 @@ function bindModelPicker() {
   }
 
   modelSelect.addEventListener("change", () => {
-    rememberModel(selectedModel());
+    modelSelect.value = selectedModel();
+    if (!ultraOnly) rememberModel(modelSelect.value);
     syncSelection();
     renderComposer();
   });
@@ -1134,24 +1372,122 @@ function bindModelPicker() {
 }
 
 document.getElementById("new-task").addEventListener("click", goHome);
+if (desktopWork) bindDesktopWork();
 bindTaskSearch("task-search");
 document.getElementById("task-search-toggle").addEventListener("click", focusTaskSearch);
 const conversationMenu = document.getElementById("conversation-menu");
 const conversationMore = document.getElementById("conversation-more");
-function positionConversationMenu() {
-  if (!conversationMenu.matches(":popover-open")) return;
-  const rect = conversationMore.getBoundingClientRect();
-  conversationMenu.style.top = rect.bottom + 8 + "px";
-  conversationMenu.style.right = Math.max(12, window.innerWidth - rect.right) + "px";
+const subagentsMenu = document.getElementById("subagents-menu");
+const subagentsToggle = document.getElementById("subagents-toggle");
+const subagentLeader = document.getElementById("subagent-leader");
+const subagentTitleIcon = document.getElementById("subagent-title-icon");
+let subagentsRequest = 0;
+function positionTopbarMenu(menu, trigger) {
+  if (!menu.matches(":popover-open")) return;
+  const rect = trigger.getBoundingClientRect();
+  const right = Math.min(window.innerWidth - rect.right, window.innerWidth - menu.offsetWidth - 12);
+  menu.style.top = rect.bottom + 8 + "px";
+  menu.style.right = Math.max(12, right) + "px";
 }
 conversationMenu.addEventListener("toggle", () => {
   conversationMore.setAttribute("aria-expanded", String(conversationMenu.matches(":popover-open")));
-  positionConversationMenu();
+  positionTopbarMenu(conversationMenu, conversationMore);
 });
 conversationMenu.addEventListener("click", (event) => {
   if (event.target.closest("button")) conversationMenu.hidePopover();
 });
-window.addEventListener("resize", positionConversationMenu);
+subagentsMenu.addEventListener("toggle", () => {
+  const open = subagentsMenu.matches(":popover-open");
+  subagentsToggle.setAttribute("aria-expanded", String(open));
+  if (!open) return;
+  positionTopbarMenu(subagentsMenu, subagentsToggle);
+  document.getElementById("subagents-list").replaceChildren();
+  void refreshSubagents(true);
+});
+window.addEventListener("resize", () => {
+  positionTopbarMenu(conversationMenu, conversationMore);
+  positionTopbarMenu(subagentsMenu, subagentsToggle);
+});
+
+function taskURL(id, mode) {
+  return "/?" + new URLSearchParams({ task: id, mode });
+}
+
+function updateTaskLink(id = "") {
+  const url = new URL(location.href);
+  if (!url.searchParams.has("task") || url.searchParams.get("task") === id) return;
+  if (id) {
+    url.searchParams.set("task", id);
+    url.searchParams.set("mode", state.mode);
+  } else {
+    url.searchParams.delete("task");
+    url.searchParams.delete("mode");
+  }
+  history.replaceState(null, "", url.pathname + url.search + url.hash);
+}
+
+function createSubagentIcon(id) {
+  // FNV-1a gives the task the same color in the list and in its own tab.
+  let hash = 2166136261;
+  for (const character of id) hash = Math.imul(hash ^ character.charCodeAt(0), 16777619);
+  const color = hash >>> 0;
+  const hue = color % 360;
+  const chroma = (13 + ((color >>> 12) % 5)) / 100;
+  const lightness = 49 + ((color >>> 24) % 7);
+  const icon = document.getElementById("hero-mark").content.firstElementChild.cloneNode(true);
+  icon.classList.replace("hero-mark", "subagent-icon");
+  icon.style.color = `oklch(${lightness}% ${chroma} ${hue})`;
+  return icon;
+}
+
+async function refreshSubagents(showLoading = false) {
+  if (!state.currentId || !subagentsMenu.matches(":popover-open")) return;
+  const id = state.currentId;
+  const mode = state.mode;
+  const list = document.getElementById("subagents-list");
+  const status = document.getElementById("subagents-status");
+  const labels = { creating: "正在启动", working: "执行中", completed: "已完成", failed: "执行失败", error: "出错", stopped: "已停止", idle: "空闲" };
+  const request = ++subagentsRequest;
+  const isCurrent = () => request === subagentsRequest && state.currentId === id && subagentsMenu.matches(":popover-open");
+  if (showLoading) {
+    status.hidden = false;
+    status.textContent = "加载中…";
+  }
+  try {
+    const { subagents } = await api("/api/tasks/" + id + "/subagents");
+    if (!isCurrent()) return;
+    const links = new Map([...list.children].map(row => [row.dataset.id, row]));
+    for (const agent of subagents) {
+      let row = links.get(agent.id);
+      if (!row) {
+        row = document.createElement("li");
+        row.dataset.id = agent.id;
+        const link = document.createElement("a");
+        link.className = "subagent-link";
+        link.href = taskURL(agent.id, mode);
+        link.target = "_blank";
+        link.rel = "noopener";
+        const label = document.createElement("div");
+        label.className = "subagent-label";
+        label.append(document.createElement("strong"), document.createElement("span"));
+        link.append(createSubagentIcon(agent.id), label);
+        row.append(link);
+        list.append(row);
+      }
+      const [title, details] = row.querySelector(".subagent-label").children;
+      title.textContent = agent.title;
+      details.textContent = [labels[agent.status], `${agent.cpu} vCPU`, `${agent.memory_mib} MiB RAM`].filter(Boolean).join(" · ");
+      links.delete(agent.id);
+    }
+    for (const row of links.values()) row.remove();
+    status.textContent = subagents.length ? "" : "暂无子 Agent";
+    status.hidden = subagents.length > 0;
+  } catch (error) {
+    if (!isCurrent()) return;
+    status.textContent = error.message;
+    status.hidden = false;
+  }
+}
 document.getElementById("title").addEventListener("click", beginRename);
 document.getElementById("title-input").addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
@@ -1283,6 +1619,22 @@ async function boot() {
     if (error.status === 401) return;
     showBanner(error.message);
   }
+  ultraOnly = state.account?.ultra_only === true;
+  liteDisabled = ultraOnly || state.account?.lite_disabled === true;
+  if (state.account?.supermika === true && storageGet("mika-mode") === "nami") {
+    state.mode = "nami";
+    restoreDraft("");
+    syncModeSelection();
+  }
+  const params = new URL(location.href).searchParams;
+  const linkedTask = params.get("task");
+  const linkedMode = params.get("mode");
+  if (linkedTask && (linkedMode === "work" || linkedMode === "code" || (linkedMode === "nami" && state.account?.supermika))) {
+    state.mode = linkedMode;
+    restoreDraft("");
+    syncModeSelection();
+  }
+  bindModelPicker();
   renderAccount();
   if (state.mode === "code") await refreshGitHubConnection();
   if (state.account?.id) {
@@ -1300,6 +1652,13 @@ async function boot() {
     if (!state.offline) showBanner(error.message);
   }
   renderAll();
+  if (/^[a-f0-9]{16}$/.test(linkedTask || "")) {
+    try {
+      await loadTask(linkedTask);
+    } catch (error) {
+      showBanner(error.message);
+    }
+  }
   window.setInterval(tick, 10000);
   const githubReturn = new URL(location.href);
   const githubOutcome = githubReturn.searchParams.get("github");
@@ -1322,6 +1681,16 @@ async function tick() {
     await refreshUsage();
     try {
       await refreshTasks();
+      if (subagentsMenu.matches(":popover-open")) await refreshSubagents();
+      if (state.task?.parent_id && state.task.status === "creating") {
+        const id = state.currentId;
+        const { task, busy } = await api("/api/tasks/" + id);
+        if (state.currentId === id) {
+          state.task = task;
+          state.busy = busy;
+          renderAll();
+        }
+      }
     } catch (error) {
       if (!state.offline) showBanner(error.message);
     }
@@ -1397,7 +1766,7 @@ async function refreshUsage() {
 }
 
 function blockedQuotaWindow() {
-  if (selectedModel() === "iceman-contributor-free") return null;
+  if (selectedModel() === liteModel) return null;
   if (!state.usage) return null;
   const now = Date.parse(state.usage.server_now) + performance.now() - state.usageReceivedAt;
   const windows = state.usage.windows.filter(window =>
@@ -1417,11 +1786,12 @@ function renderQuotaNotice() {
       ? `Mika ${period}使用额度暂时占用`
       : `Mika ${period}使用额度已用完`;
     const reset = window.resets_at ? new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(window.resets_at)) : "";
+    const liteHint = liteDisabled ? "" : "可切换至 Lite 继续使用，不消耗额度。";
     document.getElementById("quota-notice-description").textContent = occupied
-      ? "当前任务正在使用额度，任务结束后将更新可用状态。可切换至 Lite 继续使用，不消耗额度。"
+      ? "当前任务正在使用额度，任务结束后将更新可用状态。" + liteHint
       : reset
-      ? `你的使用额度将于 ${reset} 重置。可切换至 Lite 继续使用，不消耗额度。`
-      : "可切换至 Lite 继续使用，不消耗额度，或查看使用情况。";
+      ? `你的使用额度将于 ${reset} 重置。` + liteHint
+      : liteDisabled ? "可在「使用情况」中查看额度。" : "可切换至 Lite 继续使用，不消耗额度，或查看使用情况。";
   }
   for (const id of ["new-task", "new-task-mobile"]) {
     const button = document.getElementById(id);
@@ -1506,6 +1876,7 @@ function restoreDraft(key) {
 
 function goHome() {
   if (state.creating) return;
+  state.namiSelected = false;
   taskLoadVersion += 1;
   state.loadingTaskId = "";
   closeSidebar();
@@ -1513,8 +1884,11 @@ function goHome() {
   closeStream();
   resetChatSearch();
   state.currentId = "";
+  updateTaskLink();
   state.task = null;
   state.events = [];
+  codeChanges = null;
+  void refreshCodeChanges();
   resetHistory();
   state.queue = [];
   state.busy = false;
@@ -1537,10 +1911,107 @@ function goHome() {
   showPasswordSecurityReminder(true);
 }
 
+function isDesktopWork() {
+  return state.currentId === desktopWork?.id;
+}
+
+function bindDesktopWork() {
+  const entry = document.createElement("button");
+  entry.id = "desktop-work";
+  entry.type = "button";
+  entry.className = "btn btn-secondary icon-btn";
+  entry.textContent = "本地工作";
+  entry.addEventListener("click", () => {
+    if (isDesktopWork() || state.creating || state.sending || state.uploading) return;
+    goHome();
+    state.currentId = desktopWork.id;
+    state.task = { id: desktopWork.id, title: "本地工作", status: "running" };
+    state.events = desktopWork.events;
+    state.busy = desktopWork.busy;
+    restoreDraft(state.currentId);
+    clearBanner();
+    renderAll();
+    prompt.focus();
+  });
+  document.getElementById("new-task").after(entry);
+
+  const folder = document.createElement("button");
+  folder.id = "desktop-folder";
+  folder.type = "button";
+  folder.className = "composer-import icon-btn";
+  folder.hidden = true;
+  const label = document.createElement("span");
+  folder.append(label);
+  folder.addEventListener("click", async () => {
+    if (!isDesktopWork() || desktopWork.choosing || desktopWork.busy) return;
+    desktopWork.choosing = true;
+    renderComposer();
+    try {
+      const result = await window.mikaDesktop.chooseFolder();
+      if (result?.error) throw new Error(result.error);
+      if (!result?.name) return;
+      desktopWork.folder = result.name;
+      desktopWork.events.length = 0;
+      desktopWork.history = [];
+      if (isDesktopWork()) {
+        transcriptSig = "";
+        resetChatSearch();
+        clearBanner();
+        renderConversation();
+        prompt.focus();
+      }
+    } catch (error) {
+      if (isDesktopWork()) showBanner(error.message);
+    } finally {
+      desktopWork.choosing = false;
+      if (isDesktopWork()) renderComposer();
+    }
+  });
+  document.getElementById("import-file").after(folder);
+  window.mikaDesktop.onStatus((text) => {
+    desktopWork.progress = text;
+    if (isDesktopWork() && desktopWork.busy) renderConversation();
+  });
+}
+
+async function sendDesktopMessage(content = prompt.value.trim()) {
+  if (!content || !desktopWork.folder || desktopWork.choosing || desktopWork.busy) return;
+  const append = (type, text) => desktopWork.events.push({ type, text, seq: desktopWork.events.length + 1 });
+  desktopWork.busy = true;
+  desktopWork.progress = "正在连接 Mika…";
+  state.busy = true;
+  prompt.value = "";
+  delete drafts[desktopWork.id];
+  pushHistory(desktopWork.id, content);
+  append("user", content);
+  clearBanner();
+  renderConversation();
+  renderComposer();
+  try {
+    const result = await window.mikaDesktop.send(content);
+    if (result.error) append("error", result.error);
+    else if (result.text) append("assistant", result.text);
+    else if (result.stopped) append("assistant", "已停止。");
+  } catch (error) {
+    append("error", error.message);
+  } finally {
+    append("done", "");
+    desktopWork.busy = false;
+    desktopWork.progress = "";
+    if (isDesktopWork()) {
+      state.busy = false;
+      state.stopping = false;
+      renderConversation();
+      renderComposer();
+    }
+    void refreshUsage();
+  }
+}
+
 async function createTask() {
   if (state.creating) return false;
   if (!await ensureCodeAccess()) return false;
-  if (state.creating) return false;
+  if (state.creating || state.namiSelected) return false;
   if (blockedQuotaWindow()) { renderQuotaNotice(); return false; }
   state.carrying = { text: prompt.value, files: state.pending.slice() };
   prompt.value = "";
@@ -1581,6 +2052,7 @@ async function createTask() {
 
 async function openTask(id) {
   if (!await ensureCodeAccess()) return;
+  state.namiSelected = false;
   closeSidebar();
   try {
     await loadTask(id);
@@ -1597,6 +2069,7 @@ async function loadTask(id) {
   closeStream();
   resetChatSearch();
   state.loadingTaskId = id;
+  codeChangesRequest?.abort();
   stopPlayback();
   renderAll();
   let data;
@@ -1606,14 +2079,20 @@ async function loadTask(id) {
     if (version !== taskLoadVersion) return;
     state.loadingTaskId = "";
     renderAll();
-    if (previous) openStream(previous, state.lastSeq);
+    if (previous) {
+      openStream(previous, state.lastSeq);
+      void refreshCodeChanges();
+    }
     throw error;
   }
   if (version !== taskLoadVersion) return;
   if ((data.task.mode || "work") !== state.mode) {
     state.loadingTaskId = "";
     renderAll();
-    if (previous) openStream(previous, state.lastSeq);
+    if (previous) {
+      openStream(previous, state.lastSeq);
+      void refreshCodeChanges();
+    }
     throw new Error("这个聊天属于另一个模式，请先切换模式");
   }
   state.loadingTaskId = "";
@@ -1624,6 +2103,7 @@ async function loadTask(id) {
     state.carrying = null;
   }
   state.currentId = id;
+  updateTaskLink(id);
   state.filePath = "";
   state.fileList = null;
   state.preview = null;
@@ -1652,6 +2132,7 @@ async function loadTask(id) {
   const transcript = document.getElementById("transcript");
   transcript.scrollTop = transcript.scrollHeight;
   openStream(id, state.lastSeq);
+  void refreshCodeChanges();
   if (state.task && state.task.title_auto !== false && titleReady(state.events)) {
     requestTitle(id);
   }
@@ -1742,7 +2223,8 @@ async function resumeTask() {
 async function deleteTask() {
   if (!state.currentId) return;
   const title = state.task ? state.task.title : "这个任务";
-  if (!window.confirm("删除「" + title + "」？容器会停掉，工作区文件会留在本机。")) return;
+  const computers = state.task?.parent_id ? "这台电脑" : "主会话和子 Agent 的电脑";
+  if (!window.confirm("删除「" + title + "」？" + computers + "会停掉，工作区文件会留在本机。")) return;
   const id = state.currentId;
   try {
     await api("/api/tasks/" + id, { method: "DELETE" });
@@ -1753,6 +2235,7 @@ async function deleteTask() {
   closeStream();
   resetChatSearch();
   state.currentId = "";
+  updateTaskLink();
   state.task = null;
   state.events = [];
   resetHistory();
@@ -1784,7 +2267,8 @@ async function stopTurn() {
   renderConversation();
   renderComposer();
   try {
-    await api("/api/tasks/" + state.currentId + "/cancel", { method: "POST" });
+    if (isDesktopWork()) await window.mikaDesktop.stop();
+    else await api("/api/tasks/" + state.currentId + "/cancel", { method: "POST" });
   } catch (error) {
     showBanner(error.message);
   } finally {
@@ -1795,6 +2279,8 @@ async function stopTurn() {
 }
 
 async function sendMessage() {
+  if (state.namiSelected) return;
+  if (isDesktopWork()) return sendDesktopMessage();
   if (state.repositorySaving) return;
   if (!await ensureCodeAccess()) return;
   const draftText = prompt.value;
@@ -1904,6 +2390,7 @@ function invalidateFiles() {
 }
 
 function openStream(id, after) {
+  if (id === desktopWork?.id) return;
   closeStream();
   const source = new EventSource("/api/tasks/" + id + "/events?after=" + after);
   state.source = source;
@@ -1921,6 +2408,8 @@ function openStream(id, after) {
       invalidateFiles();
     }
     if (event.type === "tool_result") invalidateFiles();
+    if (event.type === "tool_result" && event.ok && githubFileWrite.test(event.name)) void refreshCodeChanges();
+    if (event.type === "tool_result" && event.name === "spawn_subagent") void refreshSubagents();
     renderConversation();
     renderComposer();
     renderComputer();
@@ -2045,11 +2534,17 @@ function bindTaskSearch(id) {
   const input = document.getElementById(id);
   if (!input) return;
   const dialog = document.getElementById("task-search-dialog");
+  const mobile = window.matchMedia("(max-width: 800px)");
   input.addEventListener("input", () => {
     state.taskQuery = input.value;
     renderTaskSearchResults();
   });
   input.addEventListener("keydown", (event) => {
+    if (mobile.matches && event.key === "Enter" && !event.isComposing) {
+      event.preventDefault();
+      input.blur();
+      return;
+    }
     if (event.isComposing || (event.key !== "ArrowDown" && event.key !== "ArrowUp")) return;
     const buttons = dialog.querySelectorAll(".task-search-result");
     if (!buttons.length) return;
@@ -2065,20 +2560,80 @@ function bindTaskSearch(id) {
     const next = index + (event.key === "ArrowDown" ? 1 : -1);
     (buttons[next] || input).focus();
   });
-  document.getElementById("task-search-close").addEventListener("click", () => dialog.close());
+  document.getElementById("task-search-clear").addEventListener("click", () => {
+    input.value = "";
+    state.taskQuery = "";
+    renderTaskSearchResults();
+    input.focus({ preventScroll: true });
+  });
+  for (const button of dialog.querySelectorAll("[data-task-filter]")) {
+    button.addEventListener("click", () => {
+      state.taskSearchFilter = button.dataset.taskFilter;
+      renderTaskSearchResults();
+    });
+  }
+  document.getElementById("task-search-close").addEventListener("click", closeTaskSearch);
+  dialog.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    closeTaskSearch();
+  });
+  window.visualViewport?.addEventListener("resize", syncTaskSearchViewport);
+  window.visualViewport?.addEventListener("scroll", syncTaskSearchViewport);
+  window.addEventListener("resize", syncTaskSearchViewport);
+  mobile.addEventListener("change", () => {
+    state.taskSearchFilter = "all";
+    if (dialog.open) renderTaskSearchResults();
+  });
   dialog.addEventListener("click", (event) => {
     if (event.target !== dialog) return;
     const rect = dialog.getBoundingClientRect();
-    if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) dialog.close();
+    if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) closeTaskSearch();
   });
   dialog.addEventListener("close", () => {
     state.taskQuery = "";
+    state.taskSearchFilter = "all";
+    taskSearchCloseAnimation?.cancel();
+    taskSearchCloseAnimation = null;
+    dialog.classList.remove("is-closing");
     input.value = "";
     const trigger = document.getElementById("task-search-toggle");
     trigger.setAttribute("aria-expanded", "false");
     const target = window.matchMedia("(max-width: 800px)").matches ? document.getElementById("sidebar-toggle") : trigger;
     target.focus({ preventScroll: true });
   });
+}
+
+function syncTaskSearchViewport() {
+  const dialog = document.getElementById("task-search-dialog");
+  if (!dialog?.open || !window.matchMedia("(max-width: 800px)").matches) return;
+  const viewport = window.visualViewport;
+  dialog.style.setProperty("--task-search-top", (viewport?.offsetTop || 0) + "px");
+  dialog.style.setProperty("--task-search-left", (viewport?.offsetLeft || 0) + "px");
+  dialog.style.setProperty("--task-search-width", (viewport?.width || window.innerWidth) + "px");
+  dialog.style.setProperty("--task-search-height", (viewport?.height || window.innerHeight) + "px");
+}
+
+async function closeTaskSearch() {
+  const dialog = document.getElementById("task-search-dialog");
+  if (!dialog.open) return;
+  if (taskSearchCloseAnimation) return taskSearchCloseAnimation.finished.catch(() => {});
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    dialog.close();
+    return;
+  }
+  const mobile = window.matchMedia("(max-width: 800px)").matches;
+  const animation = dialog.animate([
+    { opacity: 1, transform: mobile ? "translateY(0)" : "translate(-50%, -50%) scale(1)" },
+    { opacity: 0, transform: mobile ? "translateY(16px)" : "translate(-50%, -48%) scale(.98)" },
+  ], { duration: 160, easing: "cubic-bezier(.4, 0, 1, 1)", fill: "forwards" });
+  taskSearchCloseAnimation = animation;
+  dialog.classList.add("is-closing");
+  try {
+    await animation.finished;
+    if (taskSearchCloseAnimation === animation) dialog.close();
+  } catch {
+    // Reopening the search cancels its pending exit.
+  }
 }
 
 function visibleTasks() {
@@ -2133,8 +2688,13 @@ function appendTaskGroup(list, group) {
 
 function renderTaskSearchResults() {
   const results = document.getElementById("task-search-results");
-  const tasks = visibleTasks();
-  const signature = JSON.stringify([state.mode, state.taskQuery, tasks.map((task) => [task.id, task.title, task.repository])]);
+  const filter = window.matchMedia("(max-width: 800px)").matches ? state.taskSearchFilter : "all";
+  const tasks = visibleTasks().filter(task => filter === "all" || (filter === "active" ? ["running", "creating"].includes(task.status) : task.status === filter));
+  document.getElementById("task-search-clear").hidden = !state.taskQuery;
+  for (const button of document.querySelectorAll("[data-task-filter]")) {
+    button.setAttribute("aria-pressed", String(button.dataset.taskFilter === filter));
+  }
+  const signature = JSON.stringify([state.mode, state.taskQuery, filter, tasks.map((task) => [task.id, task.title, task.repository, task.status, task.updated_at])]);
   if (signature === taskSearchSig && results.childElementCount) return;
   taskSearchSig = signature;
   document.getElementById("task-search-heading").textContent = state.taskQuery.trim() ? "搜索结果" : "最近聊天";
@@ -2144,7 +2704,7 @@ function renderTaskSearchResults() {
   if (!tasks.length) {
     const empty = document.createElement("p");
     empty.className = "task-search-empty";
-    empty.textContent = state.taskQuery.trim() ? "没有找到相关聊天" : "还没有聊天记录";
+    empty.textContent = state.taskQuery.trim() ? "没有找到相关聊天" : filter !== "all" ? "暂无此状态的聊天" : "还没有聊天记录";
     results.appendChild(empty);
   }
   for (const group of taskGroups(tasks)) {
@@ -2159,11 +2719,31 @@ function renderTaskSearchResults() {
       icon.setAttribute("aria-hidden", "true");
       icon.innerHTML = '<path d="M21 11.5a9 9 0 0 1-13.3 7.9L3 21l1.6-4.7A9 9 0 1 1 21 11.5Z" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>';
       const title = document.createElement("span");
+      title.className = "task-search-result-title";
       title.textContent = task.title || "未命名聊天";
       button.title = title.textContent;
-      button.append(icon, title);
-      button.addEventListener("click", () => {
-        document.getElementById("task-search-dialog").close();
+      const iconBox = document.createElement("span");
+      iconBox.className = "task-search-result-icon";
+      iconBox.appendChild(icon);
+      const copy = document.createElement("span");
+      copy.className = "task-search-result-copy";
+      const meta = document.createElement("span");
+      meta.className = "task-search-result-meta";
+      meta.textContent = [task.repository, statusLabel[task.status], task.updated_at ? formatDayTime(task.updated_at) : ""].filter(Boolean).join(" · ");
+      const query = state.taskQuery.trim();
+      if (query) {
+        const text = title.textContent;
+        const hit = searchTextHits(text, query.toLowerCase())[0];
+        if (hit) {
+          const mark = document.createElement("mark");
+          mark.textContent = text.slice(hit.start, hit.end);
+          title.replaceChildren(document.createTextNode(text.slice(0, hit.start)), mark, document.createTextNode(text.slice(hit.end)));
+        }
+      }
+      copy.append(title, meta);
+      button.append(iconBox, copy);
+      button.addEventListener("click", async () => {
+        await closeTaskSearch();
         openTask(task.id);
       });
       container.appendChild(button);
@@ -2286,6 +2866,8 @@ async function commitRename() {
 }
 
 function renderHeader() {
+  const local = isDesktopWork();
+  document.getElementById("desktop-work")?.setAttribute("aria-pressed", String(local));
   const title = document.getElementById("title");
   const input = document.getElementById("title-input");
   const status = document.getElementById("status");
@@ -2308,12 +2890,25 @@ function renderHeader() {
     } else if (!working && spinner) spinner.remove();
   }
   if (loading || !state.task) conversationMenu.hidePopover();
+  subagentsToggle.hidden = loading || local || !state.task || Boolean(state.task.parent_id);
+  if (subagentsToggle.hidden) subagentsMenu.hidePopover();
+  subagentLeader.hidden = loading || !state.task?.parent_id;
+  subagentTitleIcon.hidden = subagentLeader.hidden;
+  if (!subagentLeader.hidden) {
+    subagentLeader.href = taskURL(state.task.parent_id, state.mode);
+    if (subagentTitleIcon.dataset.id !== state.task.id) {
+      subagentTitleIcon.replaceChildren(createSubagentIcon(state.task.id));
+      subagentTitleIcon.dataset.id = state.task.id;
+    }
+  }
   topbar.hidden = !state.task && !loading;
   if (exportButton) exportButton.hidden = !state.task || loading;
   document.getElementById("workspace").classList.toggle("is-home", !state.task && !loading);
   document.getElementById("workspace").classList.toggle("is-loading-chat", loading);
-  title.disabled = loading;
-  document.getElementById("computer-toggle").disabled = loading;
+  title.disabled = loading || local;
+  document.getElementById("computer-toggle").hidden = local;
+  document.getElementById("computer-toggle").disabled = loading || local;
+  document.getElementById("conversation-more").hidden = local;
   if (loading) {
     state.renaming = false;
     title.hidden = false;
@@ -2594,7 +3189,7 @@ function renderConversationNow() {
   }
 
   if (!state.currentId) {
-    const homeTitle = state.mode === "code" ? "我们要构建什么？" : "想要我做什么？";
+    const homeTitle = { code: "我们要构建什么？", nami: "Nami" }[state.mode] || "想要我做什么？";
     // Keep the SVG mounted so routine renders do not restart its expression cycle.
     if (transcriptSig === "home" && transcript.querySelector(".hero")) {
       transcript.querySelector(".hero-title").lastChild.nodeValue = homeTitle;
@@ -2739,7 +3334,8 @@ function renderJump() {
   const overflow = transcript.scrollHeight - transcript.clientHeight > 48;
   jump.hidden = Boolean(state.loadingTaskId) || !state.currentId || !overflow || nearBottom(transcript);
   if (jump.hidden) return;
-  const composer = document.getElementById("composer");
+  const summary = document.getElementById("code-changes");
+  const composer = summary.hidden ? document.getElementById("composer") : summary;
   const column = transcript.parentElement;
   jump.style.bottom = Math.max(8, column.clientHeight - composer.offsetTop + 8) + "px";
 }
@@ -2860,6 +3456,94 @@ function appendInline(parent, text) {
   parseInline(text).forEach((node) => parent.appendChild(node));
 }
 
+let mathAssetsReady = false;
+let mathAssetsRequest = null;
+const pendingMath = new Map();
+
+function loadMathAsset(tag, url) {
+  return new Promise((resolve, reject) => {
+    const asset = document.createElement(tag);
+    const fail = () => {
+      clearTimeout(timer);
+      asset.remove();
+      reject(new Error("公式资源加载失败"));
+    };
+    const timer = setTimeout(fail, 15000);
+    asset.onload = () => { clearTimeout(timer); resolve(); };
+    asset.onerror = fail;
+    if (tag === "link") { asset.rel = "stylesheet"; asset.href = url; }
+    else asset.src = url;
+    document.head.appendChild(asset);
+  });
+}
+
+function renderMath(node, tex, display) {
+  try {
+    const rendered = document.createElement("span");
+    window.katex.render(tex, rendered, {
+      displayMode: display, throwOnError: true, trust: false,
+      strict: "ignore", maxExpand: 200, maxSize: 20,
+    });
+    node.replaceChildren(...rendered.childNodes);
+  } catch { /* Keep the original source readable for invalid or incomplete TeX. */ }
+}
+
+function mathNode(math, display, inline = false) {
+  const node = document.createElement(display && !inline ? "div" : "span");
+  node.className = "md-math" + (display ? " md-math-display" : "");
+  node.textContent = math.raw;
+  if (math.tex === null || math.tex.length > 20000) return node;
+  if (mathAssetsReady) renderMath(node, math.tex, display);
+  else {
+    pendingMath.set(node, { tex: math.tex, display });
+    if (!mathAssetsRequest) {
+      // Plain conversations do not download the renderer, stylesheet or math fonts.
+      mathAssetsRequest = Promise.all([
+        loadMathAsset("script", "/vendor/katex/katex.min.js?v=0.19.1"),
+        loadMathAsset("link", "/vendor/katex/katex.min.css?v=0.19.1"),
+      ]).then(() => {
+        mathAssetsReady = true;
+        const transcript = document.getElementById("transcript");
+        const pinned = nearBottom(transcript);
+        for (const [target, value] of pendingMath) {
+          if (target.isConnected) renderMath(target, value.tex, value.display);
+        }
+        pendingMath.clear();
+        if (pinned) transcript.scrollTop = transcript.scrollHeight;
+        renderJump();
+      }).catch(() => {
+        pendingMath.clear();
+        mathAssetsRequest = null;
+      });
+    }
+  }
+  return node;
+}
+
+function readMath(text, start) {
+  const open = ["\\[", "\\(", "$$", "$"].find(marker => text.startsWith(marker, start));
+  if (!open || (open === "$" && /\s|\$/.test(text[start + 1] || " "))) return null;
+  const close = open === "\\[" ? "\\]" : open === "\\(" ? "\\)" : open;
+  let braces = 0;
+  for (let end = start + open.length; end < text.length; end++) {
+    if (!braces && text.startsWith(close, end)) {
+      // Avoid interpreting ordinary amounts such as "$5 and $10" as math.
+      if (open === "$" && (/\s/.test(text[end - 1]) || /[\d$]/.test(text[end + 1] || ""))) continue;
+      return { tex: text.slice(start + open.length, end), raw: text.slice(start, end + close.length),
+        next: end + close.length, display: open === "\\[" || open === "$$" };
+    }
+    if (text[end] === "\\") { end++; continue; }
+    if (open === "$" && text[end] === "\n") return null;
+    if (text[end] === "{") braces++;
+    else if (text[end] === "}") braces = Math.max(0, braces - 1);
+  }
+  return null;
+}
+
+function isDisplayMathStart(line) {
+  return /^ {0,3}(?:\\\[|\$\$)/.test(line);
+}
+
 function parseInline(text) {
   const nodes = [];
   let plain = "";
@@ -2870,16 +3554,40 @@ function parseInline(text) {
     plain = "";
   };
   while (i < text.length) {
+    if (text[i] === "\\" && (text[i + 1] === "\\" || text[i + 1] === "$")) {
+      plain += text[i + 1];
+      i += 2;
+      continue;
+    }
     if (text[i] === "`") {
-      const end = text.indexOf("`", i + 1);
+      const marker = text.slice(i).match(/^`+/)[0];
+      const end = text.indexOf(marker, i + marker.length);
       if (end > i) {
         flush();
         const code = document.createElement("code");
-        code.textContent = text.slice(i + 1, end);
+        code.textContent = text.slice(i + marker.length, end);
         nodes.push(code);
-        i = end + 1;
+        i = end + marker.length;
         continue;
       }
+    }
+    const math = readMath(text, i);
+    if (math) {
+      flush();
+      nodes.push(mathNode(math, math.display, true));
+      i = math.next;
+      continue;
+    }
+    if (text.startsWith("\\(", i) || text.startsWith("\\[", i)) {
+      // A streaming reply may stop halfway through a formula. Preserve its source.
+      plain += text.slice(i);
+      break;
+    }
+    if (text[i] === "\n") {
+      flush();
+      nodes.push(document.createElement("br"));
+      i++;
+      continue;
     }
     if (text[i] === "[") {
       const link = readLink(text, i);
@@ -2921,7 +3629,7 @@ function parseInline(text) {
 }
 
 function workspaceDownload(raw) {
-  if (!state.currentId || !raw.startsWith("/workspace/")) return null;
+  if (!state.currentId || isDesktopWork() || !raw.startsWith("/workspace/")) return null;
   let path;
   try { path = decodeURIComponent(raw.slice("/workspace/".length)); } catch { return null; }
   if (!path || /[\\\u0000-\u001f\u007f]/.test(path) || !/\.zip$/i.test(path)) return null;
@@ -2988,6 +3696,20 @@ function parseMarkdown(source) {
       blocks.push(codeBlock(lang, body.join("\n")));
       continue;
     }
+    if (isDisplayMathStart(line)) {
+      let raw = line.trimStart();
+      let math = readMath(raw, 0);
+      i++;
+      while (!math && i < lines.length && !lines[i].startsWith("```")) {
+        raw += "\n" + lines[i++];
+        math = readMath(raw, 0);
+      }
+      blocks.push(mathNode(math || { tex: null, raw }, true));
+      if (math && raw.slice(math.next).trim()) {
+        blocks.push(...parseMarkdown(raw.slice(math.next)));
+      }
+      continue;
+    }
     const title = readMarkdownHeading(line);
     if (title) {
       const heading = document.createElement("h" + title.level);
@@ -3025,10 +3747,7 @@ function parseMarkdown(source) {
       i += 1;
     }
     const paragraph = document.createElement("p");
-    para.forEach((part, index) => {
-      if (index) paragraph.appendChild(document.createElement("br"));
-      appendInline(paragraph, part.replace(/[ \t]+$/, "").replace(/\\$/, ""));
-    });
+    appendInline(paragraph, para.map(part => part.replace(/[ \t]+$/, "").replace(/\\$/, "")).join("\n"));
     blocks.push(paragraph);
   }
   return blocks;
@@ -3036,7 +3755,7 @@ function parseMarkdown(source) {
 
 function isMarkdownBlock(lines, index) {
   const line = lines[index];
-  return line.startsWith("```") || !!readMarkdownHeading(line) || /^>\s?/.test(line) || /^\s*[-*+]\s+/.test(line) || /^\s*\d+[.)]\s+/.test(line) || isTableStart(lines, index);
+  return line.startsWith("```") || isDisplayMathStart(line) || !!readMarkdownHeading(line) || /^>\s?/.test(line) || /^\s*[-*+]\s+/.test(line) || /^\s*\d+[.)]\s+/.test(line) || isTableStart(lines, index);
 }
 
 function isTableStart(lines, index) {
@@ -3139,6 +3858,7 @@ function renderMarkdownInto(container, source, showCaret) {
 function caretHost(node) {
   const last = node.lastElementChild;
   if (!last) return node;
+  if (last.classList.contains("md-math")) return node;
   if (/^(P|LI|H[1-6]|TD|TH)$/.test(last.tagName)) return last;
   if (last.tagName === "PRE") return last.querySelector("code") || last;
   if (last.tagName === "UL" || last.tagName === "OL" || last.tagName === "BLOCKQUOTE" || last.tagName === "TABLE" || last.tagName === "TBODY") {
@@ -3337,6 +4057,7 @@ window.addEventListener("scroll", positionOpenWaitSearch, true);
 
 function agentWorkingStatus() {
   if (state.stopping) return { key: "stopping", label: "停止中…" };
+  if (isDesktopWork() && desktopWork.progress) return { key: "desktop", label: desktopWork.progress };
   if (state.pendingUser) return { key: "pending", label: "发送中…" };
   for (let index = state.events.length - 1; index >= 0; index -= 1) {
     const event = state.events[index];
@@ -3949,11 +4670,13 @@ function renderPreview() {
 function renderComposer() {
   syncModeSelection();
   renderCodeTools();
+  renderCodeChanges();
   const send = document.getElementById("send");
   const label = send.querySelector(".btn-label");
+  const local = isDesktopWork();
   const blocked = state.loadingTaskId || state.creating || state.uploading || (state.task && state.task.status !== "running");
   const empty = !prompt.value.trim() && !state.pending.length;
-  prompt.disabled = Boolean(blocked);
+  prompt.disabled = Boolean(blocked || (local && (!desktopWork.folder || desktopWork.choosing || desktopWork.busy)));
   const stop = document.getElementById("stop-turn");
   stop.hidden = !state.busy || empty || Boolean(state.loadingTaskId);
   stop.disabled = state.stopping;
@@ -3965,7 +4688,7 @@ function renderComposer() {
     send.title = state.stopping ? "正在停止" : "停止生成";
     ensureIcon(send, state.stopping ? "loading-loop" : "stop");
   } else {
-    send.disabled = Boolean(blocked || empty || state.sending || state.repositorySaving || blockedQuotaWindow());
+    send.disabled = local ? (prompt.disabled || empty) : Boolean(blocked || empty || state.sending || state.repositorySaving || blockedQuotaWindow());
     const action = state.busy ? "加入队列" : "发送";
     label.textContent = action;
     send.setAttribute("aria-label", action);
@@ -3975,6 +4698,18 @@ function renderComposer() {
   document.getElementById("import-file").disabled = Boolean(state.loadingTaskId) || state.creating || state.uploading;
   const importDir = document.getElementById("import-dir");
   importDir.disabled = Boolean(state.loadingTaskId) || !state.currentId || state.uploading;
+  if (desktopWork) {
+    const folder = document.getElementById("desktop-folder");
+    folder.hidden = !local;
+    folder.disabled = desktopWork.choosing || desktopWork.busy;
+    const name = desktopWork.folder || "选择文件夹";
+    folder.lastElementChild.textContent = name;
+    if (local) ensureIcon(folder, "folder");
+    folder.title = desktopWork.folder ? "更换工作文件夹 · " + name : name;
+    folder.setAttribute("aria-label", folder.title);
+    document.getElementById("import-file").hidden = local;
+    document.getElementById("model-trigger").hidden = local;
+  }
   prompt.placeholder = state.mode === "code" ? "描述你想修改的内容…" : "畅所欲言...";
   prompt.rows = 1;
   fitPrompt();
@@ -4201,12 +4936,12 @@ function renderPlayback() {
 function renderBanner() {
   const health = state.health;
   if (!health) return;
-  if (health.docker === "offline") {
+  if (!isDesktopWork() && health.docker === "offline") {
     showBanner(health.docker_error || "控制台没有连上。请确认 Mika 已在这个地址启动。");
     state.bannerLock = false;
     return;
   }
-  if (health.docker === "error") {
+  if (!isDesktopWork() && health.docker === "error") {
     showBanner(health.docker_error || "Docker 没有就绪");
     state.bannerLock = false;
     return;
@@ -4430,6 +5165,7 @@ function chooseFiles(where) {
 }
 
 function receiveFiles(files, where) {
+  if (isDesktopWork()) return;
   if (state.loadingTaskId) return;
   const accepted = [];
   let skipped = false;
@@ -5365,18 +6101,23 @@ function focusTaskSearch() {
   const dialog = document.getElementById("task-search-dialog");
   const target = document.getElementById("task-search");
   if (!dialog || !target) return;
+  taskSearchCloseAnimation?.cancel();
+  taskSearchCloseAnimation = null;
+  dialog.classList.remove("is-closing");
   if (!dialog.open) {
     closeSidebar();
     state.taskQuery = "";
+    state.taskSearchFilter = "all";
     target.value = "";
     renderTaskSearchResults();
     dialog.style.height = "";
     dialog.showModal();
+    syncTaskSearchViewport();
     // Hold the opening height so filtering does not move the search input.
-    dialog.style.height = dialog.getBoundingClientRect().height + "px";
+    dialog.style.height = dialog.offsetHeight + "px";
     document.getElementById("task-search-toggle").setAttribute("aria-expanded", "true");
   }
-  target.focus();
+  target.focus({ preventScroll: true });
   try {
     target.select();
   } catch {
@@ -5394,11 +6135,16 @@ function closeTopLayer() {
   if (closeAccountMenu(true)) return true;
   const search = document.getElementById("task-search-dialog");
   if (search.open) {
-    search.close();
+    closeTaskSearch();
     return true;
   }
   if (conversationMenu.matches(":popover-open")) {
     conversationMenu.hidePopover();
+    return true;
+  }
+  if (subagentsMenu.matches(":popover-open")) {
+    subagentsMenu.hidePopover();
+    subagentsToggle.focus();
     return true;
   }
   const dialog = shortcutsDialog();
@@ -5429,6 +6175,7 @@ function handleGlobalKeydown(event) {
   if (document.getElementById("password-security-dialog").open) return;
   if (document.getElementById("settings-dialog")?.open) return;
   if (document.getElementById("logout-dialog").open) return;
+  if (document.getElementById("sponsor-dialog").open) return;
   if (document.getElementById("message-captcha-dialog").open) return;
   const modifier = event.ctrlKey || event.metaKey;
   const key = event.key;
@@ -5464,6 +6211,7 @@ function handleGlobalKeydown(event) {
 /* ---------- 错误消息「继续执行」 ---------- */
 
 async function sendRetry() {
+  if (isDesktopWork()) return sendDesktopMessage("继续");
   if (!state.currentId || state.busy || state.creating || state.uploading) return;
   if (blockedQuotaWindow()) { renderQuotaNotice(); return; }
   if (composerDisabled()) {

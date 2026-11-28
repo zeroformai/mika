@@ -12,7 +12,7 @@ import (
 
 const (
 	defaultTitle = "新任务"
-	imageRef     = "mika-agent:local"
+	imageRef     = "mika-agent:subagents-v1"
 )
 
 // Config is the web control plane configuration.
@@ -28,6 +28,7 @@ type Config struct {
 	MCPConfigPath        string
 	GitHubClientID       string
 	GitHubClientSecret   string
+	Casdoor              casdoorConfig
 	WebSearch            websearch.Config
 	SMTP                 mailer.Config
 	Port                 string
@@ -35,6 +36,11 @@ type Config struct {
 	OpenAIBaseURL        string
 	OpenAIAPIKey         string
 	OpenAIModel          string
+	UltraOnly            bool
+	LiteDisabled         bool
+	ProBaseURL           string
+	ProAPIKey            string
+	ProContextTokens     int
 	UltraBaseURL         string
 	UltraAPIKey          string
 	UltraContextTokens   int
@@ -72,6 +78,10 @@ func Load(root string) Config {
 	loadDotEnv(filepath.Join(root, ".env"))
 	host := getenv("MIKA_HOST", "127.0.0.1")
 	port := getenv("MIKA_PORT", "8765")
+	model := getenv("OPENAI_MODEL", "gpt-4.1-mini")
+	if model == legacyModelPro || model == retiredModelAstra {
+		model = modelPro
+	}
 	return Config{
 		Root:               root,
 		DataDir:            filepath.Join(root, "data"),
@@ -84,6 +94,13 @@ func Load(root string) Config {
 		MCPConfigPath:      getenv("MIKA_MCP_CONFIG", ""),
 		GitHubClientID:     os.Getenv("MIKA_GITHUB_CLIENT_ID"),
 		GitHubClientSecret: os.Getenv("MIKA_GITHUB_CLIENT_SECRET"),
+		Casdoor: casdoorConfig{
+			Issuer:         os.Getenv("MIKA_CASDOOR_ISSUER"),
+			LocalOrigin:    os.Getenv("MIKA_CASDOOR_LOCAL_ORIGIN"),
+			ClientID:       os.Getenv("MIKA_CASDOOR_CLIENT_ID"),
+			ClientSecret:   os.Getenv("MIKA_CASDOOR_CLIENT_SECRET"),
+			SuperMikaGroup: os.Getenv("MIKA_CASDOOR_SUPERMIKA_GROUP"),
+		},
 		SMTP: mailer.Config{
 			Host:               getenv("MIKA_SMTP_HOST", ""),
 			Port:               getenvInt("MIKA_SMTP_PORT", 465),
@@ -103,12 +120,17 @@ func Load(root string) Config {
 		ProxyPort:            getenv("MIKA_PROXY_PORT", "8766"),
 		OpenAIBaseURL:        strings.TrimRight(getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"), "/"),
 		OpenAIAPIKey:         os.Getenv("OPENAI_API_KEY"),
-		OpenAIModel:          getenv("OPENAI_MODEL", "gpt-4.1-mini"),
+		OpenAIModel:          model,
+		UltraOnly:            getenv("MIKA_ULTRA_ONLY", "false") == "true",
+		LiteDisabled:         getenv("MIKA_LITE_DISABLED", "false") == "true",
+		ProBaseURL:           strings.TrimRight(getenv("MIKA_PRO_BASE_URL", ""), "/"),
+		ProAPIKey:            os.Getenv("MIKA_PRO_API_KEY"),
+		ProContextTokens:     getenvInt("MIKA_PRO_CONTEXT_TOKENS", 0),
 		UltraBaseURL:         strings.TrimRight(getenv("MIKA_ULTRA_BASE_URL", "https://www.hejuapi.com/v1"), "/"),
 		UltraAPIKey:          os.Getenv("MIKA_ULTRA_API_KEY"),
-		UltraContextTokens:   getenvInt("MIKA_ULTRA_CONTEXT_TOKENS", 1_000_000),
+		UltraContextTokens:   getenvInt("MIKA_ULTRA_CONTEXT_TOKENS", 0),
 		MaxSteps:             getenvInt("MIKA_MAX_STEPS", 15),
-		ContextTokens:        getenvInt("MIKA_CONTEXT_TOKENS", 0),
+		ContextTokens:        getenvInt("MIKA_CONTEXT_TOKENS", 256_000),
 		WorkingContextTokens: getenvInt("MIKA_WORKING_CONTEXT_TOKENS", 16000),
 		BashTimeoutSec:       getenvInt("MIKA_BASH_TIMEOUT", 30),
 		TurnTimeoutSec:       getenvInt("MIKA_TURN_TIMEOUT", 7200),

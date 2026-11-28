@@ -65,3 +65,57 @@ func TestStreamAcceptsCompleteMessageToolCalls(t *testing.T) {
 		t.Fatalf("complete message changed: %+v, err=%v", got, err)
 	}
 }
+
+func TestStreamToolCallsWithoutIndices(t *testing.T) {
+	for _, sameChunk := range []bool{false, true} {
+		t.Run(map[bool]string{false: "separate chunks", true: "same chunk"}[sameChunk], func(t *testing.T) {
+			first := `{"id":"a","type":"function","function":{"name":"list_dir","arguments":"{\"path\":\".\"}"}}`
+			second := `{"id":"b","type":"function","function":{"name":"list_dir","arguments":"{\"path\":\"src\"}"}}`
+			var stream string
+			if sameChunk {
+				stream = `data: {"choices":[{"delta":{"tool_calls":[` + first + `,` + second + `]}}]}` + "\n"
+			} else {
+				for _, call := range []string{first, second} {
+					stream += `data: {"choices":[{"delta":{"tool_calls":[` + call + `]}}]}` + "\n"
+				}
+			}
+			stream += "data: [DONE]\n"
+			msg, err := parseChatStream(strings.NewReader(stream), func(string, string) {})
+			want := []toolCall{
+				{ID: "a", Type: "function", Function: functionCall{Name: "list_dir", Arguments: `{"path":"."}`}},
+				{ID: "b", Type: "function", Function: functionCall{Name: "list_dir", Arguments: `{"path":"src"}`}},
+			}
+			if err != nil || !reflect.DeepEqual(msg.ToolCalls, want) {
+				t.Fatalf("calls = %+v, err = %v", msg.ToolCalls, err)
+			}
+		})
+	}
+}
+
+func TestStreamToolFragmentsWithoutIndices(t *testing.T) {
+	stream := strings.Join([]string{
+		`data: {"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"read_","arguments":"{\"path\":\""}},{"id":"b","function":{"name":"list_","arguments":"{"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"id":"b","function":{"name":"dir","arguments":"}"}},{"id":"a","function":{"name":"file","arguments":"main.go\"}"}}]}}]}`,
+		`data: [DONE]`,
+	}, "\n")
+	msg, err := parseChatStream(strings.NewReader(stream), func(string, string) {})
+	want := []toolCall{
+		{ID: "a", Function: functionCall{Name: "read_file", Arguments: `{"path":"main.go"}`}},
+		{ID: "b", Function: functionCall{Name: "list_dir", Arguments: `{}`}},
+	}
+	if err != nil || !reflect.DeepEqual(msg.ToolCalls, want) {
+		t.Fatalf("calls = %+v, err = %v", msg.ToolCalls, err)
+	}
+}
+
+func TestStreamRejectsAmbiguousToolFragment(t *testing.T) {
+	stream := strings.Join([]string{
+		`data: {"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"read_file"}},{"id":"b","function":{"name":"list_dir"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{}"}}]}}]}`,
+		`data: [DONE]`,
+	}, "\n")
+	_, err := parseChatStream(strings.NewReader(stream), func(string, string) {})
+	if err == nil || !retryableCompletion(err) {
+		t.Fatalf("ambiguous fragment must be retried, got %v", err)
+	}
+}

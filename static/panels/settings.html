@@ -47,11 +47,12 @@
       <div class="settings-rows">
         <div class="settings-row"><div class="settings-copy"><span class="settings-label">用户名</span><p id="settings-account-name"></p></div><button id="settings-profile-edit" class="btn btn-secondary" type="button" aria-haspopup="dialog" aria-controls="settings-profile-dialog">编辑</button></div>
         <div class="settings-row"><div class="settings-copy"><span class="settings-label">邮箱</span><p id="settings-account-email"></p></div></div>
-        <div class="settings-row"><div class="settings-copy"><span class="settings-label">密码</span><p>验证原密码后，设置新的登录密码</p></div><button id="settings-password-edit" class="btn btn-secondary" type="button" aria-haspopup="dialog" aria-controls="settings-password-dialog">修改密码</button></div>
-        <div class="settings-row">
+        <div class="settings-row" id="settings-local-password"><div class="settings-copy"><span class="settings-label">密码</span><p>验证原密码后，设置新的登录密码</p></div><button id="settings-password-edit" class="btn btn-secondary" type="button" aria-haspopup="dialog" aria-controls="settings-password-dialog">修改密码</button></div>
+        <div class="settings-row" id="settings-local-email-verification">
           <div class="settings-copy"><label for="settings-login-email-verification">在每次登录时通过邮箱验证身份</label><p id="settings-login-email-description">开启后，登录时需要输入邮箱验证码。更改后从下次登录起生效。</p></div>
           <input id="settings-login-email-verification" class="settings-switch" type="checkbox" role="switch" aria-describedby="settings-login-email-description" checked>
         </div>
+        <div class="settings-row" id="settings-casdoor-account" hidden><div class="settings-copy"><span class="settings-label">Casdoor 账号</span></div><a id="settings-casdoor-account-link" class="btn btn-secondary" target="_blank" rel="noopener noreferrer">管理密码和验证</a></div>
         <div class="settings-row"><div class="settings-copy"><span class="settings-label">退出登录</span><p>退出当前账号，下次使用时需要重新登录</p></div><button id="settings-logout" class="btn btn-secondary" type="button">退出登录</button></div>
       </div>
       <div class="settings-legal"><a href="/terms">用户协议</a><a href="/privacy">隐私政策</a></div>
@@ -74,7 +75,7 @@
     <section id="settings-usage" class="settings-content" role="tabpanel" aria-labelledby="settings-usage-tab" tabindex="0" hidden>
       <h3>使用情况</h3>
       <div class="usage-heading"><h4>套餐限额</h4><button id="usage-refresh" class="btn btn-secondary" type="button">刷新</button></div>
-      <p id="usage-description" class="usage-description">Pro 和 Ultra 任务共享当前账号的使用额度；Lite 不消耗额度。</p>
+      <p id="usage-description" class="usage-description">Pro 和 Ultra 共享当前账号的使用额度。Lite 不消耗额度。</p>
       <div id="usage-limits" class="usage-limits" aria-busy="true" hidden>
         <div class="usage-window">
           <h5 id="usage-five-hour-label">5 小时限额</h5>
@@ -89,6 +90,34 @@
       </div>
       <p class="settings-status">用量以模型返回结果为准，缺失时估算。</p>
       <p id="usage-status" class="settings-status" role="status" aria-live="polite"></p>
+      <section id="token-activity" class="token-activity" aria-labelledby="token-activity-title" aria-busy="true">
+        <div class="token-activity-heading">
+          <h4 id="token-activity-title">Token 活动</h4>
+          <div class="token-activity-tabs" role="tablist" aria-label="Token 统计方式">
+            <button id="token-view-daily" type="button" role="tab" aria-selected="true" aria-controls="token-activity-chart" data-view="daily">每天</button>
+            <button id="token-view-weekly" type="button" role="tab" aria-selected="false" aria-controls="token-activity-chart" data-view="weekly" tabindex="-1">每周</button>
+            <button id="token-view-total" type="button" role="tab" aria-selected="false" aria-controls="token-activity-chart" data-view="total" tabindex="-1">累计总量</button>
+          </div>
+        </div>
+        <p id="token-activity-status" class="token-activity-status" role="status">正在加载 Token 活动…</p>
+        <button id="token-activity-retry" class="token-activity-retry" type="button" hidden>重试</button>
+        <div id="token-activity-content" hidden>
+          <div id="token-activity-chart" role="tabpanel" aria-labelledby="token-view-daily" tabindex="0">
+            <div id="token-activity-scroll" class="token-activity-scroll" tabindex="0" aria-label="最近十二个月的 Token 活动，可横向滚动">
+              <div id="token-activity-plot" class="token-activity-plot"></div>
+            </div>
+            <div class="token-activity-caption"><span id="token-activity-range"></span><span id="token-activity-legend" class="token-activity-legend">少<i data-level="0"></i><i data-level="1"></i><i data-level="2"></i><i data-level="3"></i><i data-level="4"></i>多</span></div>
+            <p id="token-activity-detail" class="token-activity-detail" aria-live="polite">悬停或点按图表查看用量</p>
+          </div>
+          <dl class="token-activity-summary">
+            <div><dt>今日</dt><dd id="token-today">0</dd></div>
+            <div><dt>本周</dt><dd id="token-week">0</dd></div>
+            <div><dt>近十二个月</dt><dd id="token-period">0</dd></div>
+            <div><dt>累计 Token</dt><dd id="token-total">0</dd></div>
+          </dl>
+          <p id="token-activity-note" class="token-activity-note"></p>
+        </div>
+      </section>
     </section>
   </dialog>
   <dialog id="settings-profile-dialog" class="settings-profile-dialog" aria-labelledby="settings-profile-title" aria-describedby="settings-username-description">

@@ -13,15 +13,49 @@ import (
 func TestUltraConfig(t *testing.T) {
 	t.Setenv("MIKA_ULTRA_API_KEY", "ultra-test-key")
 	t.Setenv("MIKA_ULTRA_BASE_URL", "https://ultra.example/v1/")
-	t.Setenv("MIKA_ULTRA_CONTEXT_TOKENS", "")
+	t.Setenv("MIKA_ULTRA_CONTEXT_TOKENS", "1000000")
 	cfg := Load(t.TempDir())
 	provider := cfg.forModel(modelUltra)
 	if provider.OpenAIModel != modelUltra || provider.OpenAIBaseURL != "https://ultra.example/v1" || provider.OpenAIAPIKey != "ultra-test-key" || provider.ContextTokens != 1_000_000 {
 		t.Fatal("Ultra configuration did not select its own credentials and 1M window")
 	}
 	t.Setenv("MIKA_ULTRA_CONTEXT_TOKENS", "0")
-	if cfg := Load(t.TempDir()); cfg.UltraContextTokens != 0 {
-		t.Fatal("Ultra automatic metadata mode was ignored")
+	if cfg := Load(t.TempDir()); cfg.UltraContextTokens != 0 || cfg.forModel(modelUltra).ContextTokens != cfg.ContextTokens {
+		t.Fatal("Ultra did not inherit the shared context window")
+	}
+}
+
+func TestRetiredAstraDefaultFallsBackToPro(t *testing.T) {
+	t.Setenv("OPENAI_MODEL", retiredModelAstra)
+	t.Setenv("MIKA_ULTRA_ONLY", "false")
+	cfg := Load(t.TempDir())
+	if model := cfg.defaultChatModel(); model != modelPro {
+		t.Fatalf("default model = %q, want %q", model, modelPro)
+	}
+}
+
+func TestProConfig(t *testing.T) {
+	t.Setenv("OPENAI_MODEL", legacyModelPro)
+	t.Setenv("OPENAI_API_KEY", "default-test-key")
+	t.Setenv("MIKA_PRO_BASE_URL", "https://pro.example/v1/")
+	t.Setenv("MIKA_PRO_API_KEY", "pro-test-key")
+	t.Setenv("MIKA_PRO_CONTEXT_TOKENS", "100000")
+	t.Setenv("MIKA_LITE_DISABLED", "true")
+	t.Setenv("MIKA_ULTRA_ONLY", "false")
+	cfg := Load(t.TempDir())
+	pro := cfg.forModel()
+	if pro.OpenAIModel != modelPro || pro.OpenAIBaseURL != "https://pro.example/v1" || pro.OpenAIAPIKey != "pro-test-key" || pro.ContextTokens != 100_000 {
+		t.Fatal("Pro configuration did not select Terra and its own provider")
+	}
+	if !cfg.LiteDisabled || cfg.UltraOnly {
+		t.Fatal("Lite should be disabled independently")
+	}
+	if lite := cfg.forModel(modelLite); lite.OpenAIAPIKey != "default-test-key" {
+		t.Fatal("Pro credentials affected the default provider")
+	}
+	t.Setenv("MIKA_PRO_API_KEY", "")
+	if pro := Load(t.TempDir()).forModel(); pro.OpenAIAPIKey != "" {
+		t.Fatal("the default key must not be sent to the dedicated Pro provider")
 	}
 }
 
@@ -96,10 +130,19 @@ func TestMCPHostConfigAndContainerEnvironment(t *testing.T) {
 	}
 }
 
-func TestModelContextDefaultIsAutomatic(t *testing.T) {
+func TestDefaultModelContextWindow(t *testing.T) {
 	t.Setenv("MIKA_CONTEXT_TOKENS", "")
+	t.Setenv("MIKA_PRO_CONTEXT_TOKENS", "")
+	t.Setenv("MIKA_ULTRA_CONTEXT_TOKENS", "")
+	cfg := Load(t.TempDir())
+	for _, model := range []string{modelLite, modelPro, modelUltra, "future-model"} {
+		if got := cfg.forModel(model).ContextTokens; got != 256_000 {
+			t.Errorf("%s context = %d, want 256000", model, got)
+		}
+	}
+	t.Setenv("MIKA_CONTEXT_TOKENS", "0")
 	if cfg := Load(t.TempDir()); cfg.ContextTokens != 0 {
-		t.Fatalf("default context should be discovered, got %d", cfg.ContextTokens)
+		t.Fatalf("explicit automatic context was ignored, got %d", cfg.ContextTokens)
 	}
 }
 

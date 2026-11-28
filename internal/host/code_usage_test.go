@@ -17,7 +17,7 @@ func TestCodeQuotaRatesReservationsAndRounding(t *testing.T) {
 		output, used int64
 	}{
 		{modelPro, 24, 4},
-		{modelUltra, 6, 13},
+		{modelUltra, 18, 5},
 	} {
 		t.Run(tc.model, func(t *testing.T) {
 			store := openTestStore(t)
@@ -169,7 +169,7 @@ func TestCodeQuotaMigrationPersistenceAndReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	u, _ = s.tokenUsage("owner")
-	if u.Windows[0].Used != 117 || u.Windows[1].Used != 1 || u.Windows[1].Reserved != 0 {
+	if u.Windows[0].Used != 115 || u.Windows[1].Used != 1 || u.Windows[1].Reserved != 0 {
 		t.Fatalf("discount leaked across reset: %+v", u)
 	}
 	// The already-installed RESET app only knows the old raw counter columns.
@@ -195,6 +195,7 @@ func TestCodeQuotaMigrationPersistenceAndReset(t *testing.T) {
 }
 
 func TestCodeQuotaProxyUsesStoredModeForAllModels(t *testing.T) {
+	quota := map[string]int64{modelLite: 0, modelPro: 60, modelUltra: 80}
 	for _, mode := range []string{taskModeWork, taskModeCode} {
 		for _, model := range []string{modelLite, modelPro, modelUltra} {
 			for _, stream := range []bool{false, true} {
@@ -202,6 +203,9 @@ func TestCodeQuotaProxyUsesStoredModeForAllModels(t *testing.T) {
 					s, _ := securityServer(t)
 					owner := securityAccount(t, s, "code-meter@example.com", "valid-password")
 					cookie := securitySession(t, s, owner)
+					if model == modelUltra {
+						setSuperMika(t, s.store, owner.ID, true)
+					}
 					if err := s.saveGitHub(owner.ID, sessionKey(cookie.Value), "", "fixture-token", "oauth", githubConnection{Login: "owner", ID: 1}); err != nil {
 						t.Fatal(err)
 					}
@@ -227,7 +231,7 @@ func TestCodeQuotaProxyUsesStoredModeForAllModels(t *testing.T) {
 					defer upstream.Close()
 					s.models = upstream.Client()
 					s.cfg.OpenAIModel, s.cfg.OpenAIBaseURL, s.cfg.OpenAIAPIKey = modelPro, upstream.URL, "fixture"
-					s.cfg.UltraBaseURL, s.cfg.UltraAPIKey = upstream.URL, "ultra-fixture"
+					s.cfg.UltraBaseURL, s.cfg.UltraAPIKey = upstream.URL+"/v1", "ultra-fixture"
 					body, _ := json.Marshal(map[string]any{"model": modelPro, "stream": stream, "mode": "code", "messages": []any{}})
 					req := httptest.NewRequest("POST", "/llm/v1/chat/completions", strings.NewReader(string(body)))
 					req.Header.Set("Authorization", "Bearer "+task.Token)
@@ -239,7 +243,7 @@ func TestCodeQuotaProxyUsesStoredModeForAllModels(t *testing.T) {
 						t.Fatalf("proxy: %d %s", rec.Code, rec.Body.String())
 					}
 					u, err := s.tokenUsage(owner.ID)
-					want := map[string]int64{modelLite: 0, modelPro: 60, modelUltra: 200}[model]
+					want := quota[model]
 					if mode == taskModeCode {
 						want /= 4
 					}
@@ -247,7 +251,7 @@ func TestCodeQuotaProxyUsesStoredModeForAllModels(t *testing.T) {
 						t.Fatal(err)
 					}
 					for _, w := range u.Windows {
-						if w.Used != want || w.Reserved != 0 {
+						if w.Used != want || w.Reserved != 0 || (want == 0 && w.ResetsAt != nil) {
 							t.Fatalf("proxy accounting: %+v want %d", u, want)
 						}
 					}

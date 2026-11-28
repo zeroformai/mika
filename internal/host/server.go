@@ -37,12 +37,15 @@ type Server struct {
 	titleFlight   sync.Map
 	contextFlight sync.Map
 	taskModels    sync.Map
+	desktopFlight sync.Map
 	authLimits    authLimiter
 	messageLimits messageLimiter
+	taskLifecycle messageLimiter
 	captcha       *captchaService
 	githubKeyMu   sync.Mutex
 	githubKey     []byte
 	githubHTTP    *http.Client
+	casdoor       *casdoorAuth
 }
 
 // New opens the database and Docker client.
@@ -56,19 +59,24 @@ func New(cfg Config) (*Server, error) {
 	if _, err := os.Stat(filepath.Join(cfg.StaticDir, "index.html")); err != nil {
 		return nil, fmt.Errorf("找不到网页资源 %s", cfg.StaticDir)
 	}
+	casdoor, err := newCasdoorAuth(cfg.Casdoor, cfg.PublicOrigin)
+	if err != nil {
+		return nil, err
+	}
 	store, err := Open(filepath.Join(cfg.DataDir, "mika.sqlite"))
 	if err != nil {
 		return nil, err
 	}
 	return &Server{
-		cfg:    cfg,
-		store:  store,
-		rt:     NewRuntime(cfg),
-		quick:  &http.Client{Timeout: 15 * time.Second},
-		stream: &http.Client{},
-		models: &http.Client{Timeout: 5 * time.Minute},
-		search: &websearch.Client{Config: cfg.WebSearch},
-		mail:   &mailer.Client{Config: cfg.SMTP},
+		cfg:     cfg,
+		store:   store,
+		rt:      NewRuntime(cfg),
+		quick:   &http.Client{Timeout: 15 * time.Second},
+		stream:  &http.Client{},
+		models:  &http.Client{Timeout: 5 * time.Minute},
+		search:  &websearch.Client{Config: cfg.WebSearch},
+		mail:    &mailer.Client{Config: cfg.SMTP},
+		casdoor: casdoor,
 	}, nil
 }
 
@@ -98,6 +106,8 @@ func (s *Server) Run() error {
 	proxyMux.HandleFunc("POST /llm/v1/chat/completions", s.proxyChat)
 	proxyMux.HandleFunc("GET /llm/v1/context", s.proxyModelContext)
 	proxyMux.HandleFunc("POST /llm/v1/web-search", s.proxyWebSearch)
+	proxyMux.HandleFunc("POST /llm/v1/subagents", s.spawnSubagent)
+	proxyMux.HandleFunc("GET /llm/v1/subagents/{child}", s.subagentResult)
 	for _, method := range []string{"POST", "GET", "DELETE"} {
 		proxyMux.HandleFunc(method+" /github/mcp", s.proxyGitHub)
 	}
@@ -136,17 +146,28 @@ func (s *Server) shutdown(servers ...*http.Server) {
 
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /login", s.login)
-	mux.HandleFunc("POST /login", s.loginPost)
-	mux.HandleFunc("GET /register", s.register)
-	mux.HandleFunc("POST /register", s.registerPost)
-	mux.HandleFunc("GET /verify-email", s.verifyEmailPage)
-	mux.HandleFunc("POST /verify-email", s.verifyEmailPost)
-	mux.HandleFunc("POST /verify-email/send", s.sendVerificationEmail)
+	if s.casdoor != nil {
+		mux.HandleFunc("GET /login", s.casdoorStart(false))
+		mux.HandleFunc("GET /register", s.casdoorStart(true))
+		mux.HandleFunc("GET "+casdoorCallbackPath, s.casdoorCallback)
+		mux.HandleFunc("GET /verify-email", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/login", http.StatusSeeOther)
+		})
+	} else {
+		mux.HandleFunc("GET /login", s.login)
+		mux.HandleFunc("POST /login", s.loginPost)
+		mux.HandleFunc("GET /register", s.register)
+		mux.HandleFunc("POST /register", s.registerPost)
+		mux.HandleFunc("GET /verify-email", s.verifyEmailPage)
+		mux.HandleFunc("POST /verify-email", s.verifyEmailPost)
+		mux.HandleFunc("POST /verify-email/send", s.sendVerificationEmail)
+	}
 	s.captchaRoutes(mux)
 	mux.HandleFunc("POST /logout", s.logout)
 	mux.HandleFunc("GET /api/me", s.requireAPI(s.me))
 	mux.HandleFunc("GET /api/usage", s.requireAPI(s.usage))
+	mux.HandleFunc("GET /api/usage/activity", s.requireAPI(s.usageActivity))
+	mux.HandleFunc("POST /api/desktop/chat", s.requireAPI(s.desktopChat))
 	mux.HandleFunc("GET /api/me/github/repositories", s.requireAPI(s.gitHubRepositories))
 	mux.HandleFunc("GET /api/me/github", s.requireAPI(s.gitHubStatus))
 	mux.HandleFunc("DELETE /api/me/github", s.requireAPI(s.disconnectGitHub))
@@ -154,14 +175,18 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /auth/github/callback", s.requireAPI(s.gitHubOAuthCallback))
 	mux.HandleFunc("GET /api/username-policy", s.requireAPI(s.usernameRules))
 	mux.HandleFunc("PATCH /api/me", s.requireAPI(s.updateProfile))
-	mux.HandleFunc("PATCH /api/me/security", s.requireAPI(s.updateAccountSecurity))
-	mux.HandleFunc("POST /api/me/password", s.requireAPI(s.changePassword))
+	if s.casdoor == nil {
+		mux.HandleFunc("PATCH /api/me/security", s.requireAPI(s.updateAccountSecurity))
+		mux.HandleFunc("POST /api/me/password", s.requireAPI(s.changePassword))
+	}
 	mux.HandleFunc("POST /api/me/password-reminder/dismiss", s.requireAPI(s.dismissPasswordReminder))
 	mux.HandleFunc("GET /api/health", s.requireAPI(s.health))
 	mux.HandleFunc("GET /api/tasks", s.requireAPI(s.listTasks))
 	mux.HandleFunc("POST /api/tasks", s.requireAPI(s.createTask))
 	mux.HandleFunc("GET /api/tasks/{id}", s.requireAPI(s.getTask))
+	mux.HandleFunc("GET /api/tasks/{id}/subagents", s.requireAPI(s.listSubagents))
 	mux.HandleFunc("GET /api/tasks/{id}/history", s.requireAPI(s.history))
+	mux.HandleFunc("GET /api/tasks/{id}/changes", s.requireAPI(s.taskChanges))
 	mux.HandleFunc("PUT /api/tasks/{id}/seen", s.requireAPI(s.markTaskSeen))
 	mux.HandleFunc("DELETE /api/tasks/{id}", s.requireAPI(s.deleteTask))
 	mux.HandleFunc("POST /api/tasks/{id}/messages", s.requireAPI(s.postMessage))
@@ -197,7 +222,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		dockerError = err.Error()
 	}
 	model := "configured"
-	if strings.TrimSpace(s.cfg.OpenAIAPIKey) == "" {
+	if strings.TrimSpace(s.cfg.forModel(s.cfg.defaultChatModel()).OpenAIAPIKey) == "" {
 		model = "missing"
 	}
 	writeJSON(w, http.StatusOK, map[string]string{
@@ -216,6 +241,9 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	mode, err := normalizeTaskMode(r.URL.Query().Get("mode"))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if !allowNamiMode(w, mode, user.SuperMika) {
 		return
 	}
 	tasks, err := s.store.ListByUserMode(user.ID, mode)
@@ -253,13 +281,19 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	if !allowNamiMode(w, mode, user.SuperMika) {
+		return
+	}
 	model := strings.TrimSpace(body.Model)
 	if model != "" && !allowedChatModel(model) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不支持的模型"})
 		return
 	}
 	if model == "" {
-		model = s.cfg.OpenAIModel
+		model = s.cfg.accountDefaultChatModel(user.SuperMika)
+	}
+	if !s.allowAvailableChatModel(w, model, user.SuperMika) {
+		return
 	}
 	if !s.allowTokenQuota(w, user.ID, model) {
 		return
@@ -308,13 +342,23 @@ func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	unlock := s.taskLifecycle.lock(task.leaderID())
+	defer unlock()
+	task, ok = s.task(w, r)
+	if !ok {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	s.rt.Stop(ctx, task.ContainerID, task.ID)
+	if err := s.removeTaskContainers(ctx, task); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+		return
+	}
 	if err := s.store.Delete(task.ID); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	s.taskModels.Delete(task.ID)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -344,6 +388,10 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不支持的模型"})
 		return
 	}
+	user, _ := currentUser(r)
+	if model != "" && !s.allowAvailableChatModel(w, model, user.SuperMika) {
+		return
+	}
 	if task.Status != "running" || task.HostPort == 0 {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "容器没有在运行"})
 		return
@@ -352,7 +400,10 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 	defer unlock()
 	quotaModel := model
 	if quotaModel == "" {
-		quotaModel = s.taskChatModel(task.ID)
+		quotaModel = s.taskChatModel(task.ID, user.SuperMika)
+		if allowedChatModel(quotaModel) {
+			model = quotaModel
+		}
 	}
 	if !s.allowTokenQuota(w, task.UserID, quotaModel) {
 		return
@@ -377,7 +428,7 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 		s.taskModels.Store(task.ID, model)
 	}
 	// Completed or manual titles need neither a history scan nor a watcher.
-	autoTitle := task.TitleAuto && strings.TrimSpace(s.cfg.OpenAIAPIKey) != ""
+	autoTitle := task.TitleAuto && strings.TrimSpace(s.cfg.forModel(s.titleModel(task.ID, user.SuperMika)).OpenAIAPIKey) != ""
 	var seq int64
 	if autoTitle {
 		seq = lastEventSeq(filepath.Join(s.workspace(task.ID), ".mika", "events.jsonl"))
@@ -416,7 +467,7 @@ func (s *Server) cancelTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if code == http.StatusNotFound {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "当前容器还没有停止功能。删除镜像 mika-agent:local 后恢复任务，会重新构建。"})
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "当前容器还没有停止功能。请停止旧容器后恢复任务。"})
 		return
 	}
 	if code != http.StatusOK {
@@ -563,6 +614,12 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	unlock := s.taskLifecycle.lock(task.leaderID())
+	defer unlock()
+	task, ok = s.task(w, r)
+	if !ok {
+		return
+	}
 	if !s.allowCodeMode(w, task.UserID, task.Mode) {
 		return
 	}
@@ -608,7 +665,27 @@ func (s *Server) proxyChat(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式不正确"})
 		return
 	}
-	provider := s.cfg.forModel(payload.Model)
+	s.forwardChat(w, r, task, payload.Model, body)
+}
+
+func (s *Server) forwardChat(w http.ResponseWriter, r *http.Request, task Task, model string, body []byte) {
+	member, ok := s.readSuperMikaMember(w, task.UserID)
+	if !ok || !s.allowAvailableChatModel(w, model, member) {
+		return
+	}
+	if model == modelLite || model == modelPro {
+		var payload map[string]json.RawMessage
+		if err := json.Unmarshal(body, &payload); err != nil || payload == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式不正确"})
+			return
+		}
+		delete(payload, "reasoning_effort")
+		if member {
+			payload["reasoning_effort"] = json.RawMessage(`"high"`)
+		}
+		body, _ = json.Marshal(payload)
+	}
+	provider := s.cfg.forModel(model)
 	if strings.TrimSpace(provider.OpenAIAPIKey) == "" {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "当前模型尚未配置 API 密钥"})
 		return
@@ -680,13 +757,30 @@ func (s *Server) modelTask(w http.ResponseWriter, r *http.Request) (Task, bool) 
 	if !s.allowCodeMode(w, task.UserID, task.Mode) {
 		return Task{}, false
 	}
+	if task.Mode == taskModeNami {
+		member, ok := s.readSuperMikaMember(w, task.UserID)
+		if !ok || !allowNamiMode(w, task.Mode, member) {
+			return Task{}, false
+		}
+	}
 	return task, true
 }
 
 func (s *Server) startContainer(ctx context.Context, id string) error {
+	return s.startContainerWithAssignment(ctx, id, "", "")
+}
+
+func (s *Server) startContainerWithAssignment(ctx context.Context, id, prompt, model string) error {
 	task, err := s.store.Get(id)
 	if err != nil {
 		return err
+	}
+	member, err := s.store.superMikaMember(task.UserID)
+	if err != nil {
+		return err
+	}
+	if task.Mode == taskModeNami && !member {
+		return errors.New("Nami 只对 SuperMika 用户开放")
 	}
 	githubEnabled, err := s.hasGitHub(task.UserID)
 	if err != nil {
@@ -708,12 +802,16 @@ func (s *Server) startContainer(ctx context.Context, id string) error {
 	if err := s.store.SetStatus(id, "creating"); err != nil {
 		return err
 	}
+	var resources *protocol.SubagentResources
+	if task.ParentID != "" {
+		resources = &task.Resources
+	}
 	started, err := s.rt.Start(ctx, StartSpec{
 		TaskID:               id,
 		Mode:                 task.Mode,
 		Workspace:            s.workspace(id),
 		Token:                token,
-		Model:                s.cfg.OpenAIModel,
+		Model:                s.cfg.accountDefaultChatModel(member),
 		LLMBase:              fmt.Sprintf("http://host.docker.internal:%s/llm/v1", s.cfg.ProxyPort),
 		MaxSteps:             s.cfg.MaxSteps,
 		ContextTokens:        s.cfg.ContextTokens,
@@ -721,12 +819,31 @@ func (s *Server) startContainer(ctx context.Context, id string) error {
 		BashTimeoutSec:       s.cfg.BashTimeoutSec,
 		TurnTimeoutSec:       s.cfg.TurnTimeoutSec,
 		GitHubEnabled:        githubEnabled,
+		Resources:            resources,
 	})
 	if err != nil {
 		_ = s.store.SetStatus(id, "error")
 		return err
 	}
-	return s.store.SetContainer(id, started.ContainerID, "running", started.HostPort)
+	if prompt != "" {
+		task.HostPort, task.Token = started.HostPort, token
+		status, forwardErr := s.forwardMessage(ctx, task, prompt, model)
+		if forwardErr != nil {
+			err = forwardErr
+		} else if status != http.StatusAccepted {
+			err = fmt.Errorf("agent 返回 %d", status)
+		}
+	}
+	if err == nil {
+		err = s.store.SetContainer(id, started.ContainerID, "running", started.HostPort)
+	}
+	if err != nil {
+		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		s.rt.Stop(cleanup, started.ContainerID, id)
+		_ = s.store.SetStatus(id, "error")
+	}
+	return err
 }
 
 func (s *Server) stopTask(ctx context.Context, task Task) error {
@@ -799,6 +916,9 @@ func (s *Server) task(w http.ResponseWriter, r *http.Request) (Task, bool) {
 	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return Task{}, false
+	}
+	if !allowNamiMode(w, task.Mode, user.SuperMika) {
 		return Task{}, false
 	}
 	return task, true
@@ -1017,6 +1137,7 @@ type taskView struct {
 	LastSeq    int64  `json:"last_seq"`
 	LastType   string `json:"last_type"`
 	SeenSeq    *int64 `json:"seen_seq"`
+	ParentID   string `json:"parent_id,omitempty"`
 }
 
 func toView(task Task) taskView {
@@ -1030,6 +1151,7 @@ func toView(task Task) taskView {
 		CreatedAt:  task.CreatedAt,
 		UpdatedAt:  task.UpdatedAt,
 		SeenSeq:    task.SeenSeq,
+		ParentID:   task.ParentID,
 	}
 }
 

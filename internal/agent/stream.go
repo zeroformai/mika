@@ -158,7 +158,7 @@ func applyStreamLine(line string, content *strings.Builder, calls map[int]*callA
 				ReasoningContent *string `json:"reasoning_content"`
 				Reasoning        *string `json:"reasoning"`
 				ToolCalls        []struct {
-					Index    int    `json:"index"`
+					Index    *int   `json:"index"`
 					ID       string `json:"id"`
 					Type     string `json:"type"`
 					Function struct {
@@ -193,11 +193,34 @@ func applyStreamLine(line string, content *strings.Builder, calls map[int]*callA
 		onDelta("content", *choice.Delta.Content)
 	}
 	for _, tc := range choice.Delta.ToolCalls {
-		acc, ok := calls[tc.Index]
+		// Some compatible gateways omit index, even for parallel calls. Match
+		// their stable IDs instead of merging every call into the zero index.
+		idx := 0
+		if tc.Index != nil {
+			idx = *tc.Index
+		} else if tc.ID != "" {
+			found := false
+			for _, candidate := range *order {
+				if calls[candidate].id == tc.ID {
+					idx, found = candidate, true
+					break
+				}
+			}
+			if !found {
+				for calls[idx] != nil {
+					idx++
+				}
+			}
+		} else if len(calls) == 1 {
+			idx = (*order)[0]
+		} else if len(calls) > 1 {
+			return false, &responseError{fmt.Errorf("stream tool call is missing an index or ID and cannot be matched to multiple calls")}
+		}
+		acc, ok := calls[idx]
 		if !ok {
 			acc = &callAcc{}
-			calls[tc.Index] = acc
-			*order = append(*order, tc.Index)
+			calls[idx] = acc
+			*order = append(*order, idx)
 		}
 		if tc.ID != "" {
 			acc.id = tc.ID
